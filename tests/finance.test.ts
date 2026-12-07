@@ -8,9 +8,13 @@ import {
   deleteOccurrence,
   editCategory,
   emptyLedger,
+  endRecurringFromMonth,
+  installmentInfo,
   monthEnd,
+  monthsBetween,
   occurrences,
   saveOccurrence,
+  saveRecurringFromMonth,
   validateBackup,
   validDate,
 } from "../src/lib/finance.ts";
@@ -251,4 +255,182 @@ test("editar e excluir categoria personalizada preserva backup e Outros", () => 
   assert.deepEqual(removed.customCategories, []);
   assert.deepEqual(validateBackup(JSON.parse(JSON.stringify(removed))), removed);
 });
+
+test("monthsBetween e installmentInfo calculam parcelas e respeitam fim da série", () => {
+  assert.equal(monthsBetween("2026-01", "2026-12"), 11);
+  assert.equal(monthsBetween("2026-11", "2027-02"), 3);
+
+  const continuous = entry({ recurring: true, date: "2026-01-01" });
+  assert.equal(installmentInfo(continuous, "2026-03"), null);
+
+  const parcel = entry({
+    recurring: true,
+    date: "2026-01-01",
+    endDate: "2026-03-31",
+  });
+  assert.deepEqual(installmentInfo(parcel, "2026-01"), {
+    current: 1,
+    total: 3,
+    endMonth: "2026-03",
+  });
+  assert.deepEqual(installmentInfo(parcel, "2026-03"), {
+    current: 3,
+    total: 3,
+    endMonth: "2026-03",
+  });
+  assert.equal(installmentInfo(parcel, "2026-04"), null);
+});
+
+test("saveRecurringFromMonth atualiza início e limpa overrides futuros, ou divide mantendo o passado", () => {
+  const base = entry({
+    id: "aluguel",
+    type: "expense",
+    category: "Moradia",
+    description: "Aluguel",
+    amount: 150000,
+    date: "2026-01-01",
+    status: "planned",
+    recurring: true,
+  });
+  const withOverrides = {
+    ...emptyLedger(),
+    entries: [base],
+    overrides: {
+      "aluguel@2026-01": {
+        ...base,
+        date: "2026-01-01",
+        amount: 145000,
+        recurring: false,
+      },
+      "aluguel@2026-02": {
+        ...base,
+        date: "2026-02-01",
+        amount: 155000,
+        recurring: false,
+      },
+      "aluguel@2026-04": {
+        ...base,
+        date: "2026-04-01",
+        amount: 165000,
+        recurring: false,
+      },
+    },
+  };
+
+  // Edição a partir do mês inicial atualiza série e limpa overrides >= editMonth
+  const janOcc = occurrences(withOverrides, "2026-01-31")[0];
+  const fromStart = saveRecurringFromMonth(withOverrides, janOcc, {
+    description: "Aluguel novo",
+    amount: 160000,
+    type: "expense",
+    category: "Moradia",
+    endDate: "2026-06-30",
+  });
+  assert.equal(fromStart.entries.length, 1);
+  assert.equal(fromStart.entries[0].amount, 160000);
+  assert.equal(fromStart.entries[0].endDate, "2026-06-30");
+  assert.deepEqual(Object.keys(fromStart.overrides), []);
+
+  // Limpar endDate no mês inicial volta para contínuo
+  const janAfter = occurrences(fromStart, "2026-01-31")[0];
+  const clearedEnd = saveRecurringFromMonth(fromStart, janAfter, {
+    description: "Aluguel contínuo",
+    amount: 160000,
+    type: "expense",
+    category: "Moradia",
+    endDate: undefined,
+  });
+  assert.equal(clearedEnd.entries[0].endDate, undefined);
+  assert.equal(occurrences(clearedEnd, "2026-12-31").length, 12);
+
+  // Edição no meio da série (março) preserva janeiro/fevereiro (e override de jan/fev), divide para frente
+  const marOcc = occurrences(withOverrides, "2026-03-31").find((o) =>
+    o.date.startsWith("2026-03"),
+  )!;
+  const split = saveRecurringFromMonth(
+    withOverrides,
+    marOcc,
+    {
+      description: "Aluguel reajustado",
+      amount: 180000,
+      type: "expense",
+      category: "Contas",
+      endDate: "2026-05-31",
+    },
+    "aluguel-v2",
+  );
+  assert.equal(split.entries.length, 2);
+  assert.equal(split.entries[0].endDate, "2026-02-28");
+  assert.equal(split.entries[1].id, "aluguel-v2");
+  assert.equal(split.entries[1].date, "2026-03-01");
+  assert.equal(split.entries[1].endDate, "2026-05-31");
+  assert.ok("aluguel@2026-01" in split.overrides);
+  assert.ok("aluguel@2026-02" in split.overrides);
+  assert.ok(!("aluguel@2026-04" in split.overrides));
+
+  const janToJun = occurrences(split, "2026-06-30");
+  assert.deepEqual(
+    janToJun.map((o) => [o.date.slice(0, 7), o.amount]),
+    [
+      ["2026-01", 145000],
+      ["2026-02", 155000],
+      ["2026-03", 180000],
+      ["2026-04", 180000],
+      ["2026-05", 180000],
+    ],
+  );
+
+  // Rejeita mês final anterior ao mês editado
+  assert.throws(() =>
+    saveRecurringFromMonth(withOverrides, marOcc, {
+      description: "Aluguel",
+      amount: 180000,
+      type: "expense",
+      category: "Moradia",
+      endDate: "2026-02-28",
+    }),
+  );
+});
+
+test("endRecurringFromMonth encerra a partir do meio ou exclui se for mês inicial", () => {
+  const base = entry({
+    id: "stream",
+    type: "expense",
+    category: "Assinaturas",
+    description: "Streaming",
+    amount: 4000,
+    date: "2026-01-01",
+    status: "planned",
+    recurring: true,
+  });
+  const d = {
+    ...emptyLedger(),
+    entries: [base],
+    overrides: {
+      "stream@2026-04": {
+        ...base,
+        date: "2026-04-01",
+        amount: 5000,
+        recurring: false,
+      },
+    },
+  };
+  const mar = occurrences(d, "2026-03-31").find((o) =>
+    o.date.startsWith("2026-03"),
+  )!;
+  const ended = endRecurringFromMonth(d, mar);
+  assert.equal(ended.entries.length, 1);
+  assert.equal(ended.entries[0].endDate, "2026-02-28");
+  assert.deepEqual(Object.keys(ended.overrides), []);
+  assert.deepEqual(
+    occurrences(ended, "2026-05-31").map((o) => o.date.slice(0, 7)),
+    ["2026-01", "2026-02"],
+  );
+
+  const jan = occurrences(d, "2026-01-31")[0];
+  const deletedAll = endRecurringFromMonth(d, jan);
+  assert.equal(deletedAll.entries.length, 0);
+  assert.deepEqual(deletedAll.overrides, {});
+});
+
 

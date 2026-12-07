@@ -53,6 +53,16 @@ export const classifications = [
   "card_payment_credit",
 ] as const;
 export type Classification = (typeof classifications)[number];
+export const classificationLabels: Record<Classification, string> = {
+  account_income: "Renda na conta",
+  account_expense: "Despesa na conta",
+  transfer_in: "Transferência própria · entrada",
+  transfer_out: "Transferência própria · saída",
+  card_purchase: "Compra no cartão",
+  card_refund: "Estorno no cartão",
+  card_payment: "Pagamento da fatura · conta",
+  card_payment_credit: "Pagamento/crédito registrado na fatura",
+};
 export type Invoice = {
   id: string;
   month: string;
@@ -67,11 +77,41 @@ export type ImportRecord = {
   lines: number[];
   accountIds: string[];
 };
-export type Origin = {
+export type CsvOrigin = {
+  source?: "csv";
   importId: string;
   format: "account" | "card";
   line: number;
   externalId?: string;
+};
+export type PluggyOrigin = {
+  source: "pluggy";
+  externalId: string;
+  itemId: string;
+  accountId: string;
+  institution: string;
+  accountName: string;
+  format: "account" | "card";
+};
+export type Origin = CsvOrigin | PluggyOrigin;
+export type OpenFinanceAccount = {
+  id: string;
+  itemId: string;
+  institution: string;
+  name: string;
+  format: "account" | "card";
+  balance: number;
+  subtype?: string;
+  number?: string;
+  creditLimit?: number;
+  availableCreditLimit?: number;
+  lastUpdatedAt?: string;
+};
+export type OpenFinanceState = {
+  lastSyncedAt?: string;
+  syncFrom?: string;
+  seenIds: string[];
+  accounts: OpenFinanceAccount[];
 };
 export type Entry = {
   id: string;
@@ -99,6 +139,7 @@ export type Ledger = {
   customCategories?: Category[];
   categoryOverrides?: Record<string, Category>;
   hiddenCategories?: string[];
+  openFinance?: OpenFinanceState;
 };
 export const emptyLedger = (): Ledger => ({
   version: 2,
@@ -472,6 +513,163 @@ export function deleteOccurrence(d: Ledger, o: Occurrence): Ledger {
     ? { ...d, overrides: { ...d.overrides, [o.key]: null } }
     : { ...d, entries: d.entries.filter((e) => e.id !== o.id) };
 }
+export function monthsBetween(startMonth: string, endMonth: string): number {
+  const [y1, m1] = startMonth.split("-").map(Number);
+  const [y2, m2] = endMonth.split("-").map(Number);
+  return (y2 - y1) * 12 + (m2 - m1);
+}
+export function installmentInfo(
+  source: Entry,
+  month: string,
+): { current: number; total: number; endMonth: string } | null {
+  if (!source.recurring || !source.endDate) return null;
+  const startMonth = source.date.slice(0, 7);
+  const endMonth = source.endDate.slice(0, 7);
+  const total = monthsBetween(startMonth, endMonth) + 1;
+  const current = monthsBetween(startMonth, month) + 1;
+  if (total < 1 || current < 1 || current > total) return null;
+  return { current, total, endMonth };
+}
+function withEndDate(entry: Entry, endDate?: string): Entry {
+  const rest = { ...entry };
+  delete rest.endDate;
+  return endDate ? { ...rest, endDate } : rest;
+}
+export function saveRecurringFromMonth(
+  data: Ledger,
+  occurrence: Occurrence,
+  updated: {
+    description: string;
+    amount: number;
+    type: Entry["type"];
+    category: string;
+    endDate?: string;
+  },
+  newId?: string,
+): Ledger {
+  const source = data.entries.find(
+    (e) => e.id === occurrence.sourceId && e.recurring,
+  );
+  if (!source) throw new Error("Série fixa não encontrada.");
+  const [, editMonth, extra] = occurrence.key.split("@");
+  if (extra || !editMonth || !/^20\d{2}-(0[1-9]|1[0-2])$/.test(editMonth))
+    throw new Error("Parcela recorrente inválida.");
+  const startMonth = source.date.slice(0, 7);
+  if (
+    updated.endDate !== undefined &&
+    (!validDate(updated.endDate) || updated.endDate.slice(0, 7) < editMonth)
+  )
+    throw new Error(
+      "O mês final deve ser igual ou posterior ao mês selecionado.",
+    );
+  const filterOverrides = (keepMonth: (month: string) => boolean) =>
+    Object.fromEntries(
+      Object.entries(data.overrides).filter(([key]) => {
+        if (!key.startsWith(source.id + "@")) return true;
+        const month = key.split("@")[1];
+        return Boolean(month && keepMonth(month));
+      }),
+    );
+  if (editMonth <= startMonth) {
+    if (updated.endDate !== undefined && updated.endDate < source.date)
+      throw new Error(
+        "A data final deve ser igual ou posterior ao início da série.",
+      );
+    const next: Ledger = {
+      ...data,
+      entries: data.entries.map((e) =>
+        e.id === source.id
+          ? withEndDate(
+              {
+                ...e,
+                description: updated.description,
+                amount: updated.amount,
+                type: updated.type,
+                category: updated.category,
+                recurring: true,
+              },
+              updated.endDate,
+            )
+          : e,
+      ),
+      overrides: filterOverrides((m) => m < editMonth),
+    };
+    return validateBackup(next);
+  }
+  const prevEndDate = monthEnd(monthShift(editMonth, -1));
+  const day = String(
+    Math.min(Number(source.date.slice(8)), Number(monthEnd(editMonth).slice(8))),
+  ).padStart(2, "0");
+  const nextDate = `${editMonth}-${day}`;
+  if (updated.endDate !== undefined && updated.endDate < nextDate)
+    throw new Error(
+      "A data final deve ser igual ou posterior ao mês selecionado.",
+    );
+  const nextSeries = withEndDate(
+    {
+      id: newId ?? crypto.randomUUID(),
+      description: updated.description,
+      amount: updated.amount,
+      date: nextDate,
+      category: updated.category,
+      type: updated.type,
+      status: "planned",
+      recurring: true,
+    },
+    updated.endDate,
+  );
+  const next: Ledger = {
+    ...data,
+    entries: [
+      ...data.entries.map((e) =>
+        e.id === source.id ? { ...e, endDate: prevEndDate } : e,
+      ),
+      nextSeries,
+    ],
+    overrides: filterOverrides((m) => m < editMonth),
+  };
+  return validateBackup(next);
+}
+export function endRecurringFromMonth(
+  data: Ledger,
+  occurrence: Occurrence,
+): Ledger {
+  const source = data.entries.find(
+    (e) => e.id === occurrence.sourceId && e.recurring,
+  );
+  if (!source) throw new Error("Série fixa não encontrada.");
+  const [, editMonth, extra] = occurrence.key.split("@");
+  if (extra || !editMonth || !/^20\d{2}-(0[1-9]|1[0-2])$/.test(editMonth))
+    throw new Error("Parcela recorrente inválida.");
+  const startMonth = source.date.slice(0, 7);
+  if (editMonth <= startMonth) {
+    const next: Ledger = {
+      ...data,
+      entries: data.entries.filter((e) => e.id !== source.id),
+      overrides: Object.fromEntries(
+        Object.entries(data.overrides).filter(
+          ([key]) => !key.startsWith(source.id + "@"),
+        ),
+      ),
+    };
+    return validateBackup(next);
+  }
+  const prevEndDate = monthEnd(monthShift(editMonth, -1));
+  const next: Ledger = {
+    ...data,
+    entries: data.entries.map((e) =>
+      e.id === source.id ? { ...e, endDate: prevEndDate } : e,
+    ),
+    overrides: Object.fromEntries(
+      Object.entries(data.overrides).filter(([key]) => {
+        if (!key.startsWith(source.id + "@")) return true;
+        const month = key.split("@")[1];
+        return Boolean(month && month < editMonth);
+      }),
+    ),
+  };
+  return validateBackup(next);
+}
 
 export function validateBankData(d: Ledger) {
   const fail = (): never => {
@@ -537,9 +735,55 @@ export function validateBankData(d: Ledger) {
       accountIds.add(external);
     }
   }
+  const pluggySeen = new Set<string>();
+  if (d.openFinance !== undefined) {
+    const of = d.openFinance;
+    if (
+      !of ||
+      typeof of !== "object" ||
+      Array.isArray(of) ||
+      (of.lastSyncedAt !== undefined &&
+        (typeof of.lastSyncedAt !== "string" ||
+          !Number.isFinite(Date.parse(of.lastSyncedAt)))) ||
+      (of.syncFrom !== undefined && !validDate(of.syncFrom)) ||
+      !Array.isArray(of.seenIds) ||
+      of.seenIds.length > 50000 ||
+      !of.seenIds.every((x) => str(x, 200)) ||
+      new Set(of.seenIds).size !== of.seenIds.length ||
+      !Array.isArray(of.accounts) ||
+      of.accounts.length > 100 ||
+      of.accounts.some(
+        (a) =>
+          !a ||
+          typeof a !== "object" ||
+          !str(a.id, 160) ||
+          !str(a.itemId, 160) ||
+          !str(a.institution, 120) ||
+          !str(a.name, 160) ||
+          !["account", "card"].includes(a.format) ||
+          !Number.isSafeInteger(a.balance) ||
+          Math.abs(a.balance) > 100_000_000_000 ||
+          (a.subtype !== undefined && !str(a.subtype, 80)) ||
+          (a.number !== undefined && !str(a.number, 80)) ||
+          (a.creditLimit !== undefined &&
+            (!Number.isSafeInteger(a.creditLimit) ||
+              a.creditLimit < 0 ||
+              a.creditLimit > 100_000_000_000)) ||
+          (a.availableCreditLimit !== undefined &&
+            (!Number.isSafeInteger(a.availableCreditLimit) ||
+              Math.abs(a.availableCreditLimit) > 100_000_000_000)) ||
+          (a.lastUpdatedAt !== undefined &&
+            (typeof a.lastUpdatedAt !== "string" ||
+              !Number.isFinite(Date.parse(a.lastUpdatedAt)))),
+      )
+    )
+      return fail();
+    for (const seenId of of.seenIds) pluggySeen.add(seenId);
+  }
   const groups = new Map<string, Entry[]>(),
     entryExternal = new Set<string>(),
-    originLines = new Set<string>();
+    originLines = new Set<string>(),
+    pluggyExternal = new Set<string>();
   for (const e of [
     ...d.entries,
     ...Object.values(d.overrides).filter((e): e is Entry => e !== null),
@@ -571,39 +815,70 @@ export function validateBankData(d: Ledger) {
       return fail();
     if (!kind.startsWith("card_") && e.invoiceId !== undefined) return fail();
     if (e.origin) {
-      const o = e.origin,
-        r = d.imports.find((r) => r.id === o.importId);
-      if (
-        !r ||
-        !["card", "account"].includes(o.format) ||
-        o.format !== r.format ||
-        !r.lines.includes(o.line) ||
-        e.recurring ||
-        !e.classification
-      )
-        return fail();
-      const originKey = o.importId + ":" + o.line;
-      if (originLines.has(originKey)) return fail();
-      originLines.add(originKey);
-      if (o.format === "account") {
+      if (e.origin.source === "pluggy") {
+        const o = e.origin;
         if (
-          !str(o.externalId) ||
-          !r.accountIds.includes(o.externalId!) ||
-          entryExternal.has(o.externalId!)
+          e.recurring ||
+          !e.classification ||
+          !str(o.externalId, 200) ||
+          !str(o.itemId, 160) ||
+          !str(o.accountId, 160) ||
+          !str(o.institution, 120) ||
+          !str(o.accountName, 160) ||
+          !["account", "card"].includes(o.format) ||
+          !pluggySeen.has(o.externalId) ||
+          pluggyExternal.has(o.externalId)
         )
           return fail();
-        entryExternal.add(o.externalId!);
+        pluggyExternal.add(o.externalId);
         if (
+          o.format === "account" &&
           ["card_purchase", "card_refund", "card_payment_credit"].includes(kind)
         )
           return fail();
-      } else if (
-        !["card_purchase", "card_refund", "card_payment_credit"].includes(
-          kind,
-        ) ||
-        o.externalId !== undefined
-      )
-        return fail();
+        if (
+          o.format === "card" &&
+          !["card_purchase", "card_refund", "card_payment_credit"].includes(kind)
+        )
+          return fail();
+      } else {
+        const o = e.origin,
+          r = d.imports.find((r) => r.id === o.importId);
+        if (
+          (o.source !== undefined && o.source !== "csv") ||
+          !r ||
+          !["card", "account"].includes(o.format) ||
+          o.format !== r.format ||
+          !r.lines.includes(o.line) ||
+          e.recurring ||
+          !e.classification
+        )
+          return fail();
+        const originKey = o.importId + ":" + o.line;
+        if (originLines.has(originKey)) return fail();
+        originLines.add(originKey);
+        if (o.format === "account") {
+          if (
+            !str(o.externalId) ||
+            !r.accountIds.includes(o.externalId!) ||
+            entryExternal.has(o.externalId!)
+          )
+            return fail();
+          entryExternal.add(o.externalId!);
+          if (
+            ["card_purchase", "card_refund", "card_payment_credit"].includes(
+              kind,
+            )
+          )
+            return fail();
+        } else if (
+          !["card_purchase", "card_refund", "card_payment_credit"].includes(
+            kind,
+          ) ||
+          o.externalId !== undefined
+        )
+          return fail();
+      }
     }
     if (e.settlementId !== undefined) {
       if (

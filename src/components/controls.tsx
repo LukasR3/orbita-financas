@@ -35,10 +35,7 @@ function useFloating(
       );
     if (!anchor || !popup) return;
     const bounds = anchor.getBoundingClientRect(),
-      dialog = (
-        anchor.closest("dialog") ??
-        (innerWidth > 850 ? anchor.closest(".csv-table-wrap") : null)
-      )?.getBoundingClientRect();
+      dialog = anchor.closest("dialog")?.getBoundingClientRect();
     const top = dialog ? Math.max(12, dialog.top + 16) : 12,
       bottom = dialog
         ? Math.min(innerHeight - 12, dialog.bottom - 16)

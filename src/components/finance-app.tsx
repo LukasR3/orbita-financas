@@ -1,4 +1,5 @@
 "use client";
+import Link from "next/link";
 import {
   useEffect,
   useRef,
@@ -10,27 +11,45 @@ import {
   balances,
   categoryOptions,
   cents,
+  classificationLabels,
   deleteCategory,
   deleteOccurrence,
   editCategory,
+  endRecurringFromMonth,
   entryKind,
+  installmentInfo,
   money,
   monthEnd,
   monthShift,
+  monthsBetween,
   occurrences,
   saveOccurrence,
+  saveRecurringFromMonth,
   todayISO,
   validDate,
   validateBackup,
+  type Classification,
   type Entry,
   type Ledger,
   type Occurrence,
 } from "@/lib/finance";
-import { readLedger, writeLedger } from "@/lib/storage";
+import {
+  readLedger,
+  UnauthorizedError,
+  writeLedger,
+  type StorageMode,
+  type StoredLedger,
+} from "@/lib/storage";
 import { Select, Calendar, CategoryPicker, Badge } from "./controls";
 import { EntriesPie } from "./entries-pie";
-import { CsvImport } from "./csv-import";
-import { classificationLabels } from "@/lib/nubank-csv";
+import { OpenFinancePanel } from "./open-finance";
+import { AccountsOverview } from "./accounts-overview";
+import {
+  mergePluggySync,
+  reclassifyOptions,
+  type PluggyStatusResponse,
+  type PluggySyncPayload,
+} from "@/lib/open-finance";
 
 function Icon({
   name,
@@ -43,7 +62,10 @@ function Icon({
     | "backup"
     | "settings"
     | "arrow"
-    | "close";
+    | "close"
+    | "sync"
+    | "lock"
+    | "logout";
 }) {
   const paths = {
     plus: "M12 5v14M5 12h14",
@@ -54,6 +76,9 @@ function Icon({
     settings: "M4 7h16M4 17h16M8 4v6M16 14v6",
     arrow: "M7 17 17 7M7 7h10v10",
     close: "m6 6 12 12M6 18 18 6",
+    sync: "M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16M16 16h5v5",
+    lock: "M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4",
+    logout: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9",
   };
   return (
     <svg
@@ -111,12 +136,25 @@ const monthLabel = (m: string) =>
     month: "long",
     year: "numeric",
   });
+const shortMonthLabel = (m: string) => {
+  const mon = new Date(m + "-02T12:00:00")
+    .toLocaleDateString("pt-BR", { month: "short" })
+    .replace(".", "");
+  return `${mon}/${m.slice(2, 4)}`;
+};
 const inputMoney = (n: number) => (n / 100).toFixed(2).replace(".", ",");
-type Panel = "entry" | "fixed" | "settings" | "backup" | "import" | null;
+type Panel =
+  | "entry"
+  | "fixed"
+  | "settings"
+  | "backup"
+  | "open-finance"
+  | null;
 type SortOrder = "date-desc" | "date-asc" | "amount-desc" | "amount-asc";
+type EditScope = "following" | "single";
+type DurationMode = "continuous" | "installments" | "endMonth";
 export default function FinanceApp() {
   const [data, setData] = useState<Ledger | null>(null),
-    [revision, setRevision] = useState(0),
     [error, setError] = useState(""),
     [notice, setNotice] = useState(""),
     [busy, setBusy] = useState(false);
@@ -124,6 +162,12 @@ export default function FinanceApp() {
     [month, setMonth] = useState(""),
     [panel, setPanel] = useState<Panel>(null),
     [editing, setEditing] = useState<Occurrence | null>(null);
+  const [fixedFormType, setFixedFormType] =
+      useState<Entry["type"]>("expense"),
+    [editScope, setEditScope] = useState<EditScope>("following"),
+    [durationMode, setDurationMode] = useState<DurationMode>("continuous"),
+    [installmentCount, setInstallmentCount] = useState("12"),
+    [endMonth, setEndMonth] = useState("");
   const [search, setSearch] = useState(""),
     [type, setType] = useState(""),
     [status, setStatus] = useState("");
@@ -131,39 +175,269 @@ export default function FinanceApp() {
   const [pending, setPending] = useState<Ledger | null>(null),
     [deleting, setDeleting] = useState<Occurrence | null>(null),
     [section, setSection] = useState("overview");
+  const [ofStatus, setOfStatus] = useState<PluggyStatusResponse | null>(null),
+    [ofStatusError, setOfStatusError] = useState(""),
+    [ofSyncing, setOfSyncing] = useState(false),
+    [ofError, setOfError] = useState(""),
+    [ofSummary, setOfSummary] = useState("");
+  const [storageMode, setStorageMode] = useState<StorageMode>("local"),
+    [authLocked, setAuthLocked] = useState(false),
+    [authEnabled, setAuthEnabled] = useState(false),
+    [loginPassword, setLoginPassword] = useState(""),
+    [loginError, setLoginError] = useState(""),
+    [loginBusy, setLoginBusy] = useState(false);
   const saving = useRef(false);
+  const dataRef = useRef<Ledger | null>(null);
+  const revisionRef = useRef(0);
+  const storageModeRef = useRef<StorageMode>("local");
+  const autoSynced = useRef(false);
+
+  async function refreshOpenFinanceStatus(): Promise<PluggyStatusResponse | null> {
+    setOfStatusError("");
+    try {
+      const res = await fetch("/api/open-finance/status", {
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        setOfStatusError(
+          `Não foi possível consultar /api/open-finance/status (HTTP ${res.status}). Reinicie o servidor (npm run dev).`,
+        );
+        return null;
+      }
+      const next = (await res.json()) as PluggyStatusResponse;
+      setOfStatus(next);
+      return next;
+    } catch {
+      setOfStatusError(
+        "Falha ao conectar ao servidor local. Verifique se o npm run dev está ativo.",
+      );
+      return null;
+    }
+  }
+
+  async function runOpenFinanceSync({
+    dateFrom,
+    manual,
+  }: {
+    dateFrom?: string;
+    manual: boolean;
+  }) {
+    if (ofSyncing) return;
+    setOfSyncing(true);
+    setOfError("");
+    if (manual) setOfSummary("");
+    try {
+      const res = await fetch("/api/open-finance/sync", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(dateFrom ? { dateFrom } : {}),
+      });
+      const body = (await res.json()) as PluggySyncPayload & { error?: string };
+      if (!res.ok) {
+        throw new Error(
+          body.error || "Não foi possível sincronizar com o Open Finance.",
+        );
+      }
+      const latest = dataRef.current;
+      if (!latest) return;
+      const merged = mergePluggySync(latest, body);
+      const summary =
+        merged.addedVisible > 0
+          ? `Open Finance: ${merged.addedVisible} ${merged.addedVisible === 1 ? "lançamento sincronizado" : "lançamentos sincronizados"}.`
+          : merged.addedHiddenPayments > 0
+            ? `Open Finance: ${merged.addedHiddenPayments} ${merged.addedHiddenPayments === 1 ? "pagamento de fatura registrado" : "pagamentos de fatura registrados"} no saldo.`
+            : "Open Finance atualizado. Nenhum lançamento novo encontrado.";
+      const extra =
+        manual && merged.skippedCsvOverlap > 0
+          ? ` (${merged.skippedCsvOverlap} já importado(s) por CSV)`
+          : "";
+      const fullSummary = summary + extra;
+      const saved = await persist(
+        merged.ledger,
+        manual || merged.addedVisible > 0 ? fullSummary : "",
+      );
+      if (!saved) return;
+      setOfSummary(fullSummary);
+      if (manual && merged.addedVisible > 0) {
+        setMonth(merged.targetMonth ?? todayISO().slice(0, 7));
+        setSection("transactions");
+        setSearch("");
+        setType("");
+        setStatus("");
+        setPanel(null);
+        window.scrollTo({ top: 0, behavior: "smooth" });
+      }
+    } catch (e) {
+      const msg =
+        e instanceof Error
+          ? e.message
+          : "Falha ao sincronizar com o Open Finance.";
+      setOfError(msg);
+      if (manual) setError(msg);
+    } finally {
+      setOfSyncing(false);
+    }
+  }
+
+  async function applyLoadedLedger(
+    v: StoredLedger,
+    isActive?: () => boolean,
+  ) {
+    if (isActive && !isActive()) return;
+    const now = todayISO();
+    setToday(now);
+    setMonth(now.slice(0, 7));
+    setStorageMode(v.mode);
+    storageModeRef.current = v.mode;
+    dataRef.current = v.data;
+    revisionRef.current = v.revision;
+    setAuthLocked(false);
+    setData(v.data);
+
+    void fetch("/api/auth/status", { cache: "no-store" })
+      .then((r) => (r.ok ? (r.json() as Promise<{ enabled?: boolean }>) : null))
+      .then((st) => {
+        if ((!isActive || isActive()) && st) {
+          setAuthEnabled(Boolean(st.enabled));
+        }
+      })
+      .catch(() => {});
+
+    const statusRes = await refreshOpenFinanceStatus();
+    if (
+      (isActive && !isActive()) ||
+      !statusRes?.configured ||
+      autoSynced.current
+    ) {
+      return;
+    }
+    autoSynced.current = true;
+    const lastSynced = v.data.openFinance?.lastSyncedAt;
+    const elapsed = lastSynced
+      ? Date.now() - Date.parse(lastSynced)
+      : Infinity;
+    if (elapsed >= 15 * 60 * 1000) {
+      let dateFrom =
+        v.data.openFinance?.syncFrom ?? statusRes.defaultSyncFrom ?? now;
+      if (lastSynced) {
+        const sevenDaysAgo = new Date(Date.parse(lastSynced) - 7 * 86_400_000)
+          .toISOString()
+          .slice(0, 10);
+        if (sevenDaysAgo > dateFrom) dateFrom = sevenDaysAgo;
+      }
+      void runOpenFinanceSync({ dateFrom, manual: false });
+    }
+  }
+
+  function handleLoadError(e: unknown, isActive?: () => boolean) {
+    if (isActive && !isActive()) return;
+    if (e instanceof UnauthorizedError) {
+      setAuthLocked(true);
+      setAuthEnabled(true);
+      setError("");
+      return;
+    }
+    setError(
+      e instanceof Error
+        ? e.message
+        : "Falha ao carregar os dados. Tente novamente.",
+    );
+  }
+
+  async function loadLedgerAndSync() {
+    try {
+      const v = await readLedger();
+      await applyLoadedLedger(v);
+    } catch (e) {
+      handleLoadError(e);
+    }
+  }
+
   useEffect(() => {
     let active = true;
     readLedger()
-      .then((v) => {
-        if (!active) return;
-        const now = todayISO();
-        setToday(now);
-        setMonth(now.slice(0, 7));
-        setData(v.data);
-        setRevision(v.revision);
-      })
-      .catch((e) => {
-        if (active) setError(e.message);
-      });
+      .then((v) => applyLoadedLedger(v, () => active))
+      .catch((e) => handleLoadError(e, () => active));
     const timer = setInterval(() => setToday(todayISO()), 60000);
     return () => {
       active = false;
       clearInterval(timer);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  async function handleLogin(e: FormEvent) {
+    e.preventDefault();
+    if (loginBusy) return;
+    setLoginBusy(true);
+    setLoginError("");
+    try {
+      const res = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: loginPassword }),
+      });
+      const body = (await res.json().catch(() => null)) as
+        | { error?: string }
+        | null;
+      if (!res.ok) {
+        setLoginError(body?.error || "Senha incorreta.");
+        return;
+      }
+      setLoginPassword("");
+      setAuthEnabled(true);
+      autoSynced.current = false;
+      await loadLedgerAndSync();
+    } catch {
+      setLoginError("Falha ao verificar a senha. Tente novamente.");
+    } finally {
+      setLoginBusy(false);
+    }
+  }
+
+  async function handleLogout() {
+    try {
+      await fetch("/api/auth/logout", { method: "POST" });
+    } catch {
+      // ignore network glitches on logout
+    }
+    dataRef.current = null;
+    revisionRef.current = 0;
+    autoSynced.current = false;
+    setData(null);
+    setPanel(null);
+    setNotice("");
+    setError("");
+    setLoginPassword("");
+    setLoginError("");
+    setAuthLocked(true);
+  }
+
   async function persist(next: Ledger, message: string) {
     if (saving.current) return false;
     saving.current = true;
     setBusy(true);
     setError("");
     try {
-      const rev = await writeLedger(next, revision);
+      const rev = await writeLedger(
+        next,
+        revisionRef.current,
+        storageModeRef.current,
+      );
+      revisionRef.current = rev;
+      dataRef.current = next;
       setData(next);
-      setRevision(rev);
-      setNotice(message);
+      if (message) setNotice(message);
       return true;
     } catch (e) {
+      if (e instanceof UnauthorizedError) {
+        dataRef.current = null;
+        setData(null);
+        setPanel(null);
+        setAuthEnabled(true);
+        setAuthLocked(true);
+        return false;
+      }
       setError(
         e instanceof Error ? e.message : "Falha ao salvar. Tente novamente.",
       );
@@ -194,10 +468,32 @@ export default function FinanceApp() {
     setNotice("");
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
-  function addFixed() {
-    setEditing(null);
-    setPanel("fixed");
+  function openFixedModal(
+    item: Occurrence | null,
+    initialType: Entry["type"] = "expense",
+  ) {
+    if (!data) return;
     setError("");
+    setEditing(item);
+    setFixedFormType(item?.type ?? initialType);
+    setEditScope("following");
+    const source = item
+      ? data.entries.find((e) => e.id === item.sourceId)
+      : undefined;
+    if (source?.endDate) {
+      const targetEnd = source.endDate.slice(0, 7);
+      const validTarget = targetEnd >= month ? targetEnd : month;
+      setDurationMode("endMonth");
+      setEndMonth(validTarget);
+      setInstallmentCount(
+        String(Math.max(1, monthsBetween(month, validTarget) + 1)),
+      );
+    } else {
+      setDurationMode("continuous");
+      setEndMonth(monthShift(month, 11) <= "2099-12" ? monthShift(month, 11) : "2099-12");
+      setInstallmentCount("12");
+    }
+    setPanel("fixed");
   }
   async function submitEntry(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -205,9 +501,25 @@ export default function FinanceApp() {
     try {
       if (editing?.origin) {
         const fields = new FormData(event.currentTarget);
-        const next = {
+        const options = reclassifyOptions(editing);
+        const rawClass = fields.get("classification");
+        const nextClassification = (
+          rawClass ? String(rawClass) : entryKind(editing)
+        ) as Classification;
+        if (options.length > 0 && !options.includes(nextClassification)) {
+          throw new Error("Classificação incompatível com esta origem.");
+        }
+        const incoming = [
+          "account_income",
+          "transfer_in",
+          "card_refund",
+          "card_payment_credit",
+        ].includes(nextClassification);
+        const next: Entry = {
           ...editing,
           description: String(fields.get("description")).trim(),
+          classification: nextClassification,
+          type: incoming ? "income" : "expense",
         };
         if (!next.description) throw new Error("Informe uma descrição.");
         if (
@@ -224,15 +536,109 @@ export default function FinanceApp() {
 
       const f = new FormData(event.currentTarget),
         amount = cents(String(f.get("amount"))),
-        date =
-          panel === "fixed"
-            ? (editing?.date ?? month + "-01")
-            : String(f.get("date")),
-        entryStatus =
-          panel === "fixed"
-            ? (editing?.status ?? "planned")
-            : (String(f.get("status")) as Entry["status"]);
+        description = String(f.get("description")).trim(),
+        entryType = String(f.get("type")) as Entry["type"];
       if (amount <= 0) throw new Error("Informe um valor maior que zero.");
+      if (!description)
+        throw new Error("Escreva uma descrição para o lançamento.");
+
+      if (panel === "fixed") {
+        const category = String(f.get("category"));
+        const isFollowing = !editing || editScope === "following";
+        let resolvedEndDate: string | undefined;
+        if (isFollowing) {
+          if (durationMode === "installments") {
+            const count = Number(installmentCount.trim());
+            if (!Number.isInteger(count) || count < 1 || count > 360)
+              throw new Error(
+                "Informe uma quantidade inteira de parcelas entre 1 e 360.",
+              );
+            const targetEnd = monthShift(month, count - 1);
+            if (targetEnd > "2099-12")
+              throw new Error(
+                "O mês final ultrapassa o limite suportado (2099).",
+              );
+            resolvedEndDate = monthEnd(targetEnd);
+          } else if (durationMode === "endMonth") {
+            if (!/^20\d{2}-(0[1-9]|1[0-2])$/.test(endMonth))
+              throw new Error("Informe um mês final válido.");
+            if (endMonth < month)
+              throw new Error(
+                "O mês final deve ser igual ou posterior a " +
+                  monthLabel(month) +
+                  ".",
+              );
+            resolvedEndDate = monthEnd(endMonth);
+          }
+        }
+        if (editing && editScope === "following") {
+          const next = saveRecurringFromMonth(data, editing, {
+            description,
+            amount,
+            type: entryType,
+            category,
+            endDate: resolvedEndDate,
+          });
+          if (
+            await persist(
+              next,
+              "Valor mensal atualizado para este mês e os próximos.",
+            )
+          ) {
+            setPanel(null);
+            setEditing(null);
+          }
+          return;
+        }
+        if (editing && editScope === "single") {
+          const entry: Entry = {
+            id: editing.sourceId,
+            description,
+            amount,
+            date: editing.date,
+            type: entryType,
+            status: editing.status,
+            category,
+            recurring: false,
+          };
+          if (
+            await persist(
+              saveOccurrence(data, editing, entry),
+              "Alteração salva apenas para este mês.",
+            )
+          ) {
+            setPanel(null);
+            setEditing(null);
+          }
+          return;
+        }
+        const entry: Entry = {
+          id: crypto.randomUUID(),
+          description,
+          amount,
+          date: month + "-01",
+          type: entryType,
+          status: "planned",
+          category,
+          recurring: true,
+          ...(resolvedEndDate ? { endDate: resolvedEndDate } : {}),
+        };
+        if (
+          await persist(
+            { ...data, entries: [...data.entries, entry] },
+            entryType === "income"
+              ? "Entrada mensal salva."
+              : "Despesa mensal salva.",
+          )
+        ) {
+          setPanel(null);
+          setEditing(null);
+        }
+        return;
+      }
+
+      const date = String(f.get("date")),
+        entryStatus = String(f.get("status")) as Entry["status"];
       if (!validDate(date))
         throw new Error("Informe uma data válida entre 2000 e 2099.");
       if (entryStatus === "done" && date > today)
@@ -246,20 +652,14 @@ export default function FinanceApp() {
         );
       const entry: Entry = {
         id: editing?.sourceId ?? crypto.randomUUID(),
-        description: String(f.get("description")).trim(),
+        description,
         amount,
         date,
-        type: String(f.get("type")) as Entry["type"],
+        type: entryType,
         status: entryStatus,
-        category:
-          panel === "fixed"
-            ? String(f.get("category"))
-            : (editing?.category ?? "Outros"),
-        recurring:
-          !editing && (panel === "fixed" || f.get("recurring") === "on"),
+        category: editing?.category ?? "Outros",
+        recurring: !editing && f.get("recurring") === "on",
       };
-      if (!entry.description)
-        throw new Error("Escreva uma descrição para o lançamento.");
       const end = String(f.get("endDate") ?? "");
       if (entry.recurring && end) {
         if (!validDate(end) || end < date)
@@ -310,6 +710,49 @@ export default function FinanceApp() {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     setNotice("Backup exportado. Guarde o arquivo em um local seguro.");
   }
+  if (authLocked)
+    return (
+      <main className="auth-screen">
+        <div className="auth-card">
+          <div className="brand">
+            <span className="brand-symbol" aria-hidden="true" />
+            Órbita
+          </div>
+          <div className="auth-head">
+            <span className="auth-badge" aria-hidden="true">
+              <Icon name="lock" />
+            </span>
+            <div>
+              <h1>Acesso protegido</h1>
+              <p>Digite sua senha para abrir suas finanças.</p>
+            </div>
+          </div>
+          <form className="auth-form" onSubmit={handleLogin}>
+            <label>
+              Senha
+              <input
+                type="password"
+                name="password"
+                autoComplete="current-password"
+                required
+                autoFocus
+                disabled={loginBusy}
+                value={loginPassword}
+                onChange={(e) => setLoginPassword(e.target.value)}
+              />
+            </label>
+            {loginError && (
+              <p role="alert" className="error">
+                {loginError}
+              </p>
+            )}
+            <button type="submit" className="primary" disabled={loginBusy}>
+              {loginBusy ? "Verificando…" : "Entrar"}
+            </button>
+          </form>
+        </div>
+      </main>
+    );
   if (!data || !month)
     return (
       <main className="loading">
@@ -386,17 +829,50 @@ export default function FinanceApp() {
       color={categoryList.find((c) => c.name === name)?.color ?? "#aaa5b8"}
     />
   );
+  const sourceMap = new Map(data.entries.map((e) => [e.id, e]));
+  const fixedRemainder = fixedIncome - fixedExpense;
+  const isDeficit = fixedRemainder < 0;
+  const installmentExpense = fixed
+    .filter(
+      (e) =>
+        e.type === "expense" && Boolean(sourceMap.get(e.sourceId)?.endDate),
+    )
+    .reduce((a, e) => a + e.amount, 0);
+  const continuousExpense = fixedExpense - installmentExpense;
+  const commitmentPct =
+    fixedIncome > 0
+      ? Math.round((fixedExpense / fixedIncome) * 100)
+      : fixedExpense > 0
+        ? 100
+        : 0;
+  const commitmentDenom = Math.max(fixedIncome, fixedExpense, 1);
+  const commitmentCategories = Array.from(
+    fixed
+      .filter((e) => e.type === "expense")
+      .reduce((map, item) => {
+        map.set(item.category, (map.get(item.category) ?? 0) + item.amount);
+        return map;
+      }, new Map<string, number>())
+      .entries(),
+  )
+    .map(([name, amount]) => ({
+      name,
+      amount,
+      color: categoryList.find((c) => c.name === name)?.color ?? "#aaa5b8",
+    }))
+    .sort((a, b) => b.amount - a.amount);
+  const currentMonth = today.slice(0, 7);
   return (
     <div className="app-shell">
       <header className="topbar">
-        <a href="/" className="brand" aria-label="Órbita início">
+        <Link href="/" className="brand" aria-label="Órbita início">
           <span className="brand-symbol" aria-hidden="true" />
           Órbita
-        </a>
+        </Link>
         <nav aria-label="Navegação principal">
           {(
             [
-              ["overview", "Fixos do mês", "grid"],
+              ["overview", "Mensais", "grid"],
               ["transactions", "Pontuais", "list"],
             ] as const
           ).map(([id, label, icon]) => (
@@ -413,6 +889,12 @@ export default function FinanceApp() {
             <Icon name="backup" />
             Backup
           </button>
+          {authEnabled && (
+            <button type="button" onClick={() => void handleLogout()}>
+              <Icon name="logout" />
+              Sair
+            </button>
+          )}
         </nav>
       </header>
       <main className="main-content">
@@ -428,39 +910,112 @@ export default function FinanceApp() {
                   <p>
                     {section === "overview"
                       ? "O que entra, o que sai e o que sobra. Todo mês."
-                      : "Compras, extras e imprevistos, separados dos seus fixos."}
+                      : "Compras, extras e imprevistos, separados dos seus mensais."}
                   </p>
                 </div>
-                <button
-                  className="primary"
-                  onClick={
-                    section === "overview"
-                      ? addFixed
-                      : () => {
-                          setError("");
-                          setPanel("import");
-                        }
-                  }
-                >
-                  <Icon name={section === "overview" ? "plus" : "backup"} />
-                  {section === "overview"
-                    ? "Adicionar valor fixo"
-                    : "Importar CSVs"}
-                </button>
+                {section === "overview" ? (
+                  <div className="page-heading-actions">
+                    <button
+                      type="button"
+                      className="btn-income"
+                      onClick={() => openFixedModal(null, "income")}
+                    >
+                      <Icon name="plus" />
+                      Entrada mensal
+                    </button>
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => openFixedModal(null, "expense")}
+                    >
+                      <Icon name="plus" />
+                      Despesa mensal
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => {
+                      setError("");
+                      if (!ofStatus || ofStatusError) {
+                        void refreshOpenFinanceStatus();
+                      }
+                      setPanel("open-finance");
+                    }}
+                  >
+                    <Icon name="sync" />
+                    {ofSyncing ? "Sincronizando…" : "Open Finance"}
+                  </button>
+                )}
               </div>
               <div className="period-row">
-                <label className="month-picker">
-                  Período{" "}
-                  <Calendar
-                    label="Mês do painel"
-                    mode="month"
-                    value={month}
-                    onChange={setMonth}
-                  />
-                </label>
-                <span className="local-status">
-                  <span /> Salvo
-                </span>
+                <div className="month-picker">
+                  <span>Período</span>
+                  <div className="month-nav">
+                    <button
+                      type="button"
+                      className="month-step"
+                      aria-label="Mês anterior"
+                      disabled={month <= "2000-01"}
+                      onClick={() => setMonth(monthShift(month, -1))}
+                    >
+                      ‹
+                    </button>
+                    <Calendar
+                      label="Mês do painel"
+                      mode="month"
+                      value={month}
+                      onChange={setMonth}
+                    />
+                    <button
+                      type="button"
+                      className="month-step"
+                      aria-label="Próximo mês"
+                      disabled={month >= "2099-12"}
+                      onClick={() => setMonth(monthShift(month, 1))}
+                    >
+                      ›
+                    </button>
+                  </div>
+                  {month !== currentMonth && (
+                    <button
+                      type="button"
+                      className="quiet month-today-btn"
+                      onClick={() => setMonth(currentMonth)}
+                    >
+                      Mês atual
+                    </button>
+                  )}
+                </div>
+                <div className="period-statuses">
+                  {(ofSyncing || data.openFinance?.lastSyncedAt) && (
+                    <button
+                      type="button"
+                      className="quiet of-status-pill"
+                      onClick={() => {
+                        setError("");
+                        setPanel("open-finance");
+                      }}
+                    >
+                      <Icon name="sync" />
+                      {ofSyncing
+                        ? "Sincronizando bancos…"
+                        : `Open Finance · ${new Date(
+                            data.openFinance!.lastSyncedAt!,
+                          ).toLocaleTimeString("pt-BR", {
+                            hour: "2-digit",
+                            minute: "2-digit",
+                          })}`}
+                    </button>
+                  )}
+                  <span
+                    className={`local-status ${storageMode === "cloud" ? "is-cloud" : ""}`}
+                  >
+                    <span />{" "}
+                    {storageMode === "cloud" ? "Salvo na nuvem" : "Salvo"}
+                  </span>
+                </div>
               </div>
               {notice && (
                 <div className="notice" role="status">
@@ -482,91 +1037,189 @@ export default function FinanceApp() {
                 <>
                   <div
                     className="fixed-totals"
-                    aria-label="Resumo dos valores fixos"
+                    aria-label="Resumo mensal"
                   >
                     <article>
-                      <span>Entradas fixas</span>
+                      <span>Entradas mensais</span>
                       <strong className="income">{money(fixedIncome)}</strong>
                       <small>Salário, benefícios e rendimentos</small>
                     </article>
                     <article>
-                      <span>Despesas fixas</span>
+                      <span>Despesas mensais</span>
                       <strong>{money(fixedExpense)}</strong>
-                      <small>Contas, assinaturas e compromissos</small>
+                      <small>
+                        {installmentExpense > 0
+                          ? `Contínuos: ${money(continuousExpense)} · Parcelas: ${money(installmentExpense)}`
+                          : "Contas, assinaturas e compromissos"}
+                      </small>
                     </article>
-                    <article className="fixed-remainder">
+                    <article
+                      className={
+                        "fixed-remainder" + (isDeficit ? " is-negative" : "")
+                      }
+                    >
                       <span>
-                        {fixedIncome - fixedExpense < 0
-                          ? "Falta para cobrir os fixos"
-                          : "Sobra após os fixos"}
+                        {isDeficit ? "Falta no mês" : "Sobra mensal"}
                       </span>
-                      <strong>{money(fixedIncome - fixedExpense)}</strong>
+                      <strong
+                        className={
+                          isDeficit
+                            ? "expense"
+                            : fixedRemainder > 0
+                              ? "income"
+                              : ""
+                        }
+                      >
+                        {money(fixedRemainder)}
+                      </strong>
                       <small>Entradas menos despesas deste mês</small>
                     </article>
                   </div>
+                  <div className="commitment-panel">
+                    <div className="commitment-head">
+                      <span>Comprometimento das entradas mensais</span>
+                      <strong className={isDeficit ? "expense" : ""}>
+                        {fixedIncome === 0 && fixedExpense === 0
+                          ? "Adicione entradas e despesas para acompanhar"
+                          : fixedIncome === 0
+                            ? `Sem entradas mensais cadastradas (${money(fixedExpense)} em despesas)`
+                            : isDeficit
+                              ? `${commitmentPct}% das entradas · falta ${money(Math.abs(fixedRemainder))}`
+                              : `${commitmentPct}% comprometido · ${Math.max(0, 100 - commitmentPct)}% livre`}
+                      </strong>
+                    </div>
+                    <div
+                      className={
+                        "commitment-track" + (isDeficit ? " is-over" : "")
+                      }
+                      aria-hidden="true"
+                    >
+                      {commitmentCategories.map((cat) => (
+                        <div
+                          key={cat.name}
+                          className="commitment-segment"
+                          title={`${cat.name}: ${money(cat.amount)}`}
+                          style={{
+                            width: `${(cat.amount / commitmentDenom) * 100}%`,
+                            background: cat.color,
+                          }}
+                        />
+                      ))}
+                    </div>
+                  </div>
                   <p className="fixed-scope-note">
-                    Orçamento mensal dos seus fixos. Gastos pontuais e saldo
-                    anterior ficam fora deste resumo.
+                    Resumo das suas entradas e despesas mensais. Lançamentos
+                    pontuais e saldo anterior ficam fora deste cálculo.
                   </p>
                   <div className="fixed-lists">
                     {(["income", "expense"] as const).map((kind) => {
-                      const items = fixed.filter((e) => e.type === kind);
+                      const items = fixed
+                        .filter((e) => e.type === kind)
+                        .sort(
+                          (a, b) =>
+                            b.amount - a.amount ||
+                            a.description.localeCompare(b.description, "pt-BR"),
+                        );
+                      const listTotal = items.reduce((a, e) => a + e.amount, 0);
                       return (
                         <section className="fixed-list" key={kind}>
                           <div className="section-heading">
-                            <h2>
-                              {kind === "income"
-                                ? "Entradas fixas"
-                                : "Despesas fixas"}
-                            </h2>
-                            <span className="count">{items.length}</span>
+                            <div className="fixed-list-title">
+                              <h2>
+                                {kind === "income"
+                                  ? "Entradas mensais"
+                                  : "Despesas mensais"}
+                              </h2>
+                              <span className="count">{items.length}</span>
+                            </div>
+                            <button
+                              type="button"
+                              className="list-add-button"
+                              aria-label={
+                                kind === "income"
+                                  ? "Adicionar entrada mensal"
+                                  : "Adicionar despesa mensal"
+                              }
+                              onClick={() => openFixedModal(null, kind)}
+                            >
+                              <Icon name="plus" />
+                              Nova
+                            </button>
                           </div>
                           {items.length ? (
                             <ul>
-                              {items.map((item) => (
-                                <li key={item.key}>
-                                  <div className="fixed-item-main">
-                                    <div>
+                              {items.map((item) => {
+                                const source = sourceMap.get(item.sourceId);
+                                const inst = source
+                                  ? installmentInfo(source, month)
+                                  : null;
+                                const share =
+                                  items.length > 1 && listTotal > 0
+                                    ? Math.round((item.amount / listTotal) * 100)
+                                    : null;
+                                return (
+                                  <li key={item.key} className="fixed-row">
+                                    <div className="fixed-item-info">
                                       <strong>{item.description}</strong>
-                                      {badge(item.category)}
+                                      <div className="fixed-item-meta">
+                                        {badge(item.category)}
+                                        {inst && (
+                                          <span
+                                            className={
+                                              "installment-pill" +
+                                              (inst.current === inst.total
+                                                ? " is-final"
+                                                : "")
+                                            }
+                                          >
+                                            {inst.total === 1
+                                              ? "Só este mês"
+                                              : inst.current === inst.total
+                                                ? `Última · ${inst.current}/${inst.total}`
+                                                : `${inst.current}/${inst.total} · até ${shortMonthLabel(inst.endMonth)}`}
+                                          </span>
+                                        )}
+                                        {share !== null && (
+                                          <span className="item-share">
+                                            {share}%
+                                          </span>
+                                        )}
+                                      </div>
                                     </div>
-                                    <strong
-                                      className={
-                                        kind === "income" ? "income" : ""
-                                      }
-                                    >
-                                      {money(item.amount)}
-                                    </strong>
-                                  </div>
-                                  <div className="fixed-item-actions">
-                                    <div className="row-actions">
-                                      <button
-                                        aria-label={
-                                          "Editar " + item.description
+                                    <div className="fixed-item-right">
+                                      <strong
+                                        className={
+                                          "fixed-item-amount" +
+                                          (kind === "income" ? " income" : "")
                                         }
-                                        onClick={() => {
-                                          setEditing(item);
-                                          setError("");
-                                          setPanel("fixed");
-                                        }}
                                       >
-                                        Editar
-                                      </button>
-                                      <button
-                                        aria-label={
-                                          "Excluir " + item.description
-                                        }
-                                        onClick={() => {
-                                          setError("");
-                                          setDeleting(item);
-                                        }}
-                                      >
-                                        Excluir
-                                      </button>
+                                        {money(item.amount)}
+                                      </strong>
+                                      <div className="row-actions">
+                                        <button
+                                          aria-label={
+                                            "Editar " + item.description
+                                          }
+                                          onClick={() => openFixedModal(item)}
+                                        >
+                                          Editar
+                                        </button>
+                                        <button
+                                          aria-label={
+                                            "Excluir " + item.description
+                                          }
+                                          onClick={() => {
+                                            setError("");
+                                            setDeleting(item);
+                                          }}
+                                        >
+                                          Excluir
+                                        </button>
+                                      </div>
                                     </div>
-                                  </div>
-                                </li>
-                              ))}
+                                  </li>
+                                );
+                              })}
                             </ul>
                           ) : (
                             <div className="fixed-empty">
@@ -582,10 +1235,17 @@ export default function FinanceApp() {
                     })}
                   </div>
                   <p className="fixed-scope-note">
-                    Cadastre uma vez e repita nos próximos meses. Edite o valor
-                    quando precisar.
+                    Cadastre uma vez para repetir nos próximos meses ou defina
+                    parcelas e mês final.
                   </p>
                 </>
+              ) : (data.openFinance?.accounts.length ?? 0) > 0 ? (
+                <AccountsOverview
+                  accounts={data.openFinance!.accounts}
+                  lastSyncedAt={data.openFinance?.lastSyncedAt}
+                  summary={summary}
+                  monthLabel={monthLabel(month)}
+                />
               ) : (
                 <>
                   <div className="balance-grid">
@@ -597,7 +1257,7 @@ export default function FinanceApp() {
                       <strong className="balance-number">
                         {money(summary.current)}
                       </strong>
-                      <p>Fixos + pontuais realizados até {dateLabel(today)}</p>
+                      <p>Mensais + pontuais realizados até {dateLabel(today)}</p>
                       <button
                         className="quiet balance-adjust"
                         onClick={() => {
@@ -656,10 +1316,14 @@ export default function FinanceApp() {
                   <div>
                     <h2>
                       {section === "overview"
-                        ? "Seus fixos ao longo dos meses"
+                        ? "Evolução mensal"
                         : "Pontuais ao longo dos meses"}
                     </h2>
-                    <p>Entradas e despesas · últimos 6 meses</p>
+                    <p>
+                      {section === "overview"
+                        ? "Entradas e despesas mensais · últimos 6 meses"
+                        : "Entradas e despesas · últimos 6 meses"}
+                    </p>
                   </div>
                   <Icon name="chart" />
                 </div>
@@ -696,11 +1360,11 @@ export default function FinanceApp() {
                 <div className="legend">
                   <span>
                     <i className="income-bg" />
-                    Rendas
+                    {section === "overview" ? "Entradas" : "Rendas"}
                   </span>
                   <span>
                     <i className="purple-bg" />
-                    Gastos
+                    {section === "overview" ? "Despesas" : "Gastos"}
                   </span>
                   {section !== "overview" && (
                     <span className="muted">Trechos claros: previstos</span>
@@ -709,7 +1373,7 @@ export default function FinanceApp() {
                 <div
                   className="bar-chart"
                   role="img"
-                  aria-label="Gráfico de rendas e gastos. Valores detalhados na tabela abaixo."
+                  aria-label="Gráfico de entradas e despesas. Valores detalhados na tabela abaixo."
                 >
                   {stats.map((s) => (
                     <div
@@ -737,10 +1401,14 @@ export default function FinanceApp() {
                                   ) + "%",
                               }}
                               title={
-                                money(actual) +
-                                " realizados; " +
-                                money(planned) +
-                                " previstos"
+                                section === "overview"
+                                  ? (t === "income"
+                                      ? "Entradas: "
+                                      : "Despesas: ") + money(actual + planned)
+                                  : money(actual) +
+                                    " realizados; " +
+                                    money(planned) +
+                                    " previstos"
                               }
                             >
                               <div
@@ -771,30 +1439,70 @@ export default function FinanceApp() {
                   <div className="table-scroll">
                     <table>
                       <thead>
-                        <tr>
-                          <th>Mês</th>
-                          <th>Rendas realizadas</th>
-                          <th>Rendas previstas</th>
-                          <th>Gastos realizados</th>
-                          <th>Gastos previstos</th>
-                        </tr>
+                        {section === "overview" ? (
+                          <tr>
+                            <th>Mês</th>
+                            <th>Entradas</th>
+                            <th>Despesas</th>
+                            <th>Sobra</th>
+                          </tr>
+                        ) : (
+                          <tr>
+                            <th>Mês</th>
+                            <th>Rendas realizadas</th>
+                            <th>Rendas previstas</th>
+                            <th>Gastos realizados</th>
+                            <th>Gastos previstos</th>
+                          </tr>
+                        )}
                       </thead>
                       <tbody>
-                        {stats.map((s) => (
-                          <tr key={s.month}>
-                            <td>{monthLabel(s.month)}</td>
-                            <td>{money(s.income)}</td>
-                            <td>{money(s.plannedIncome)}</td>
-                            <td>{money(s.expense)}</td>
-                            <td>{money(s.plannedExpense)}</td>
-                          </tr>
-                        ))}
+                        {stats.map((s) => {
+                          if (section === "overview") {
+                            const totalIn = s.income + s.plannedIncome;
+                            const totalOut = s.expense + s.plannedExpense;
+                            const net = totalIn - totalOut;
+                            return (
+                              <tr key={s.month}>
+                                <td>{monthLabel(s.month)}</td>
+                                <td>{money(totalIn)}</td>
+                                <td>{money(totalOut)}</td>
+                                <td
+                                  className={
+                                    net < 0
+                                      ? "expense"
+                                      : net > 0
+                                        ? "income"
+                                        : ""
+                                  }
+                                >
+                                  {money(net)}
+                                </td>
+                              </tr>
+                            );
+                          }
+                          return (
+                            <tr key={s.month}>
+                              <td>{monthLabel(s.month)}</td>
+                              <td>{money(s.income)}</td>
+                              <td>{money(s.plannedIncome)}</td>
+                              <td>{money(s.expense)}</td>
+                              <td>{money(s.plannedExpense)}</td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
                 </details>
               </article>
-              <EntriesPie items={section === "overview" ? fixed : punctual} />
+              <EntriesPie
+                key={section}
+                items={section === "overview" ? fixed : punctual}
+                categories={categoryList}
+                defaultGroupBy={section === "overview" ? "category" : "item"}
+                allowToggle={section === "overview"}
+              />
             </section>
             {section === "transactions" && (
               <section id="transactions" className="transactions">
@@ -877,10 +1585,9 @@ export default function FinanceApp() {
                                   <small>
                                     {e.origin && (
                                       <span className="origin-label">
-                                        Nubank ·{" "}
-                                        {e.origin.format === "card"
-                                          ? "fatura"
-                                          : "conta"}{" "}
+                                        {e.origin.source === "pluggy"
+                                          ? `${e.origin.institution} · ${e.origin.format === "card" ? "cartão" : "conta"}`
+                                          : `Nubank · ${e.origin.format === "card" ? "fatura" : "conta"}`}{" "}
                                         ·{" "}
                                         {
                                           classificationLabels[
@@ -972,8 +1679,16 @@ export default function FinanceApp() {
           title={
             panel === "fixed"
               ? editing
-                ? "Editar fixo deste mês"
-                : "Adicionar valor fixo"
+                ? editScope === "single"
+                  ? fixedFormType === "income"
+                    ? "Editar entrada deste mês"
+                    : "Editar despesa deste mês"
+                  : fixedFormType === "income"
+                    ? "Editar entrada mensal"
+                    : "Editar despesa mensal"
+                : fixedFormType === "income"
+                  ? "Nova entrada mensal"
+                  : "Nova despesa mensal"
               : editing
                 ? "Editar lançamento"
                 : "Novo lançamento pontual"
@@ -985,10 +1700,12 @@ export default function FinanceApp() {
               {editing?.origin ? (
                 <>
                   <p className="form-hint">
+                    {editing.origin.source === "pluggy"
+                      ? `${editing.origin.institution} · `
+                      : ""}
                     {classificationLabels[editing.classification!]} ·{" "}
                     {dateLabel(editing.date)} · {money(editing.amount)}. Os
-                    dados financeiros e a origem são preservados; edite
-                    apenas a descrição aqui.
+                    dados financeiros e a origem são preservados.
                   </p>
                   <label>
                     Descrição
@@ -999,39 +1716,72 @@ export default function FinanceApp() {
                       defaultValue={editing.description}
                     />
                   </label>
+                  {reclassifyOptions(editing).length > 1 && (
+                    <label>
+                      Classificação
+                      <Select
+                        label="Classificação"
+                        name="classification"
+                        defaultValue={entryKind(editing)}
+                        options={reclassifyOptions(editing).map((option) => ({
+                          value: option,
+                          label: classificationLabels[option],
+                        }))}
+                      />
+                    </label>
+                  )}
                 </>
               ) : (
                 <>
-                  <div
-                    className={panel === "fixed" ? "form-stack" : "form-grid"}
-                  >
-                    <label>
-                      Tipo
-                      <Select
-                        label="Tipo"
-                        name="type"
-                        defaultValue={editing?.type ?? "expense"}
-                        options={[
-                          { value: "expense", label: "Despesa" },
-                          { value: "income", label: "Renda" },
-                        ]}
-                      />
-                    </label>
-                    {panel !== "fixed" && (
+                  {panel === "fixed" && !editing ? (
+                    <input type="hidden" name="type" value={fixedFormType} />
+                  ) : (
+                    <div
+                      className={panel === "fixed" ? "form-stack" : "form-grid"}
+                    >
                       <label>
-                        Situação
-                        <Select
-                          label="Situação"
-                          name="status"
-                          defaultValue={editing?.status ?? "done"}
-                          options={[
-                            { value: "done", label: "Realizado" },
-                            { value: "planned", label: "Previsto" },
-                          ]}
-                        />
+                        Tipo
+                        {panel === "fixed" ? (
+                          <Select
+                            label="Tipo"
+                            name="type"
+                            value={fixedFormType}
+                            onChange={(value) =>
+                              setFixedFormType(value as Entry["type"])
+                            }
+                            options={[
+                              { value: "expense", label: "Despesa" },
+                              { value: "income", label: "Entrada" },
+                            ]}
+                          />
+                        ) : (
+                          <Select
+                            label="Tipo"
+                            name="type"
+                            defaultValue={editing?.type ?? "expense"}
+                            options={[
+                              { value: "expense", label: "Despesa" },
+                              { value: "income", label: "Renda" },
+                            ]}
+                          />
+                        )}
                       </label>
-                    )}
-                  </div>
+                      {panel !== "fixed" && (
+                        <label>
+                          Situação
+                          <Select
+                            label="Situação"
+                            name="status"
+                            defaultValue={editing?.status ?? "done"}
+                            options={[
+                              { value: "done", label: "Realizado" },
+                              { value: "planned", label: "Previsto" },
+                            ]}
+                          />
+                        </label>
+                      )}
+                    </div>
+                  )}
                   <label>
                     Valor (R$)
                     <input
@@ -1049,7 +1799,9 @@ export default function FinanceApp() {
                       name="description"
                       placeholder={
                         panel === "fixed"
-                          ? "Ex.: salário, vale-alimentação, aluguel"
+                          ? fixedFormType === "income"
+                            ? "Ex.: salário, vale-alimentação, rendimentos"
+                            : "Ex.: aluguel, internet, parcela do celular"
                           : "Ex.: mercado, presente, conserto"
                       }
                       required
@@ -1098,13 +1850,136 @@ export default function FinanceApp() {
                       />
                     )}
                   </div>
-                  {panel === "fixed" && !editing && (
+                  {panel === "fixed" && editing && (
+                    <div className="fixed-option-group">
+                      <span className="field-label">Aplicar alteração em</span>
+                      <div
+                        className="segmented-control"
+                        role="group"
+                        aria-label="Aplicar alteração em"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={editScope === "following"}
+                          onClick={() => setEditScope("following")}
+                        >
+                          Este mês e próximos
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={editScope === "single"}
+                          onClick={() => setEditScope("single")}
+                        >
+                          Apenas este mês
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {panel === "fixed" && (!editing || editScope === "following") && (
+                    <div className="fixed-option-group">
+                      <span className="field-label">Duração</span>
+                      <div
+                        className="segmented-control"
+                        role="group"
+                        aria-label="Duração"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={durationMode === "continuous"}
+                          onClick={() => setDurationMode("continuous")}
+                        >
+                          Contínuo
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={durationMode === "installments"}
+                          onClick={() => setDurationMode("installments")}
+                        >
+                          Parcelas
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={durationMode === "endMonth"}
+                          onClick={() => setDurationMode("endMonth")}
+                        >
+                          Mês final
+                        </button>
+                      </div>
+                      {durationMode === "installments" && (
+                        <div className="duration-detail">
+                          <label>
+                            Quantidade de parcelas
+                            <input
+                              name="installmentCount"
+                              inputMode="numeric"
+                              placeholder="Ex.: 12"
+                              value={installmentCount}
+                              onChange={(e) =>
+                                setInstallmentCount(e.target.value)
+                              }
+                            />
+                          </label>
+                          {(() => {
+                            const count = Number(installmentCount.trim());
+                            if (!Number.isInteger(count) || count < 1 || count > 360)
+                              return (
+                                <p className="form-hint">
+                                  Informe um número inteiro de 1 a 360 parcelas.
+                                </p>
+                              );
+                            const targetEnd = monthShift(month, count - 1);
+                            return (
+                              <p className="form-hint">
+                                {targetEnd <= "2099-12"
+                                  ? `${count} ${count === 1 ? "parcela" : "parcelas"} · até ${monthLabel(targetEnd)}`
+                                  : "O mês final ultrapassa o limite suportado (2099)."}
+                              </p>
+                            );
+                          })()}
+                        </div>
+                      )}
+                      {durationMode === "endMonth" && (
+                        <div className="duration-detail">
+                          <label>
+                            Mês final
+                            <Calendar
+                              label="Mês final"
+                              mode="month"
+                              value={endMonth}
+                              onChange={setEndMonth}
+                            />
+                          </label>
+                          {endMonth >= month ? (
+                            <p className="form-hint">
+                              {(() => {
+                                const total = monthsBetween(month, endMonth) + 1;
+                                return `${editing ? "Restam" : "Total de"} ${total} ${total === 1 ? "parcela" : "parcelas"} (até ${monthLabel(endMonth)})`;
+                              })()}
+                            </p>
+                          ) : (
+                            <p className="form-hint">
+                              O mês final deve ser igual ou posterior a{" "}
+                              {monthLabel(month)}.
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                  {panel === "fixed" && !editing && durationMode === "continuous" && (
                     <p className="form-hint">
                       Começa em {monthLabel(month)} e se repete todo mês. Não é
                       necessário informar um dia.
                     </p>
                   )}
-                  {editing?.key.includes("@") && (
+                  {panel === "fixed" && editing && editScope === "following" && (
+                    <p className="form-hint">
+                      A alteração passa a valer de {monthLabel(month)} em
+                      diante, preservando os meses anteriores.
+                    </p>
+                  )}
+                  {editing?.key.includes("@") &&
+                    (panel !== "fixed" || editScope === "single") && (
                     <p className="form-hint">
                       Esta alteração vale apenas para {monthLabel(month)}. Os
                       outros meses mantêm o valor original.
@@ -1125,7 +2000,11 @@ export default function FinanceApp() {
                   {busy
                     ? "Salvando…"
                     : panel === "fixed"
-                      ? "Salvar valor fixo"
+                      ? editing
+                        ? "Salvar alterações"
+                        : fixedFormType === "income"
+                          ? "Salvar entrada mensal"
+                          : "Salvar despesa mensal"
                       : "Salvar lançamento"}
                 </button>
               </div>
@@ -1133,22 +2012,22 @@ export default function FinanceApp() {
           </form>
         </Modal>
       )}
-      {panel === "import" && (
-        <Modal title="Importar CSVs" onClose={close}>
-          <CsvImport
+      {panel === "open-finance" && (
+        <Modal title="Open Finance · Meu Pluggy" onClose={close}>
+          <OpenFinancePanel
             data={data}
             today={today}
             busy={busy}
-            saveError={error}
-            onSave={persist}
-            onComplete={(targetMonth) => {
-              setMonth(targetMonth);
-              setSection("transactions");
-              setSearch("");
-              setType("");
-              setStatus("");
-              setPanel(null);
-              window.scrollTo({ top: 0, behavior: "smooth" });
+            status={ofStatus}
+            statusError={ofStatusError}
+            syncing={ofSyncing}
+            syncError={ofError}
+            lastSummary={ofSummary}
+            onRefreshStatus={async () => {
+              await refreshOpenFinanceStatus();
+            }}
+            onSync={async (dateFrom) => {
+              await runOpenFinanceSync({ dateFrom, manual: true });
             }}
           />
         </Modal>
@@ -1236,8 +2115,10 @@ export default function FinanceApp() {
           <div className="backup-section">
             <h3>Restaurar um backup</h3>
             <p>
-              Selecione um arquivo JSON de até 5 MB. Você poderá conferir antes
-              de substituir os dados.
+              Selecione um arquivo JSON de até 5 MB.{" "}
+              {storageMode === "cloud"
+                ? "Ao confirmar, os dados do banco na nuvem (Neon) serão substituídos integralmente."
+                : "Você poderá conferir antes de substituir os dados."}
             </p>
             <input
               aria-label="Selecionar backup JSON"
@@ -1329,27 +2210,59 @@ export default function FinanceApp() {
             </button>
           </div>
           {deleting.key.includes("@") && (
-            <button
-              disabled={busy}
-              className="delete-series"
-              onClick={async () => {
-                const next = {
-                  ...data,
-                  entries: data.entries.filter(
-                    (e) => e.id !== deleting.sourceId,
-                  ),
-                  overrides: Object.fromEntries(
-                    Object.entries(data.overrides).filter(
-                      ([k]) => !k.startsWith(deleting.sourceId + "@"),
+            <div className="delete-series-actions">
+              {(() => {
+                const deletingSource = sourceMap.get(deleting.sourceId);
+                const deletingMonth = deleting.key.split("@")[1];
+                return Boolean(
+                  deletingSource &&
+                    deletingMonth &&
+                    deletingMonth > deletingSource.date.slice(0, 7),
+                );
+              })() && (
+                <button
+                  type="button"
+                  disabled={busy}
+                  className="delete-series"
+                  onClick={async () => {
+                    const deletingMonth = deleting.key.split("@")[1];
+                    if (
+                      await persist(
+                        endRecurringFromMonth(data, deleting),
+                        "Série encerrada a partir de " +
+                          monthLabel(deletingMonth) +
+                          ".",
+                      )
+                    )
+                      setDeleting(null);
+                  }}
+                >
+                  Encerrar a partir deste mês
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={busy}
+                className="delete-series"
+                onClick={async () => {
+                  const next = {
+                    ...data,
+                    entries: data.entries.filter(
+                      (e) => e.id !== deleting.sourceId,
                     ),
-                  ),
-                };
-                if (await persist(next, "Série inteira excluída."))
-                  setDeleting(null);
-              }}
-            >
-              Excluir toda a série e seu histórico
-            </button>
+                    overrides: Object.fromEntries(
+                      Object.entries(data.overrides).filter(
+                        ([k]) => !k.startsWith(deleting.sourceId + "@"),
+                      ),
+                    ),
+                  };
+                  if (await persist(next, "Série inteira excluída."))
+                    setDeleting(null);
+                }}
+              >
+                Excluir toda a série e seu histórico
+              </button>
+            </div>
           )}
         </Modal>
       )}

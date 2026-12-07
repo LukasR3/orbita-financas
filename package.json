@@ -3,14 +3,15 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "next dev",
-    "build": "next build",
+    "dev": "next dev --webpack",
+    "build": "next build --webpack",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --experimental-strip-types --test tests/finance.test.ts tests/nubank-csv.test.ts",
+    "test": "node --experimental-strip-types --test tests/finance.test.ts tests/open-finance.test.ts tests/auth-and-storage.test.ts",
     "test:e2e": "playwright test"
   },
   "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
     "next": "16.3.5",
     "react": "19.2.8",
     "react-dom": "19.2.8"
