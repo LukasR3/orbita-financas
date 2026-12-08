@@ -1,21 +1,21 @@
 import { test, expect } from "@playwright/test";
 
-test.beforeEach(async ({ page }) => {
-  await page.route("**/api/ledger", async (route) => {
+test.beforeEach(async ({ context }) => {
+  await context.route("**/api/ledger", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({ mode: "local" }),
     });
   });
-  await page.route("**/api/auth/status", async (route) => {
+  await context.route("**/api/auth/status", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "application/json",
       body: JSON.stringify({ enabled: false, authenticated: true }),
     });
   });
-  await page.route("**/api/open-finance/status", async (route) => {
+  await context.route("**/api/open-finance/status", async (route) => {
     await route.fulfill({
       status: 200,
       contentType: "application/json",
@@ -59,6 +59,16 @@ async function period(page, month) {
     })
     .click();
 }
+async function expandFixedList(page, label) {
+  await expect(
+    page.getByRole("heading", { name: "O essencial do seu mês." }),
+  ).toBeVisible();
+  const btn = page.getByRole("button", {
+    name: `Expandir ${label}`,
+    exact: true,
+  });
+  if ((await btn.count()) > 0) await btn.click();
+}
 async function addFixed(
   page,
   description,
@@ -86,7 +96,7 @@ async function addFixed(
     .click();
   await expect(dialog).not.toBeVisible();
 }
-test("fixos simples, pontuais separados, persistência, recorrência e backup", async ({
+test("fixos simples, pontuais separados, persistência e recorrência", async ({
   page,
 }, testInfo) => {
   const errors = [];
@@ -129,6 +139,17 @@ test("fixos simples, pontuais separados, persistência, recorrência e backup", 
     .getByRole("button", { name: "Salvar despesa mensal", exact: true })
     .click();
   await expect(dialog).not.toBeVisible();
+  // Listas começam recolhidas por padrão exibindo o subtotal no cabeçalho
+  await expect(
+    page.getByRole("button", { name: "Expandir Entradas mensais", exact: true }),
+  ).toHaveAttribute("aria-expanded", "false");
+  await expect(
+    page.getByRole("button", { name: "Expandir Despesas mensais", exact: true }),
+  ).toHaveAttribute("aria-expanded", "false");
+  await page.locator(".fixed-lists").screenshot({
+    path: testInfo.outputPath("fixed-lists-collapsed.png"),
+  });
+  await expandFixedList(page, "Despesas mensais");
   await expect(page.locator(".fixed-lists")).toContainText("1/3 · até mar/26");
   await expect(page.locator(".fixed-remainder strong")).toContainText(
     "3.760,10",
@@ -150,17 +171,40 @@ test("fixos simples, pontuais separados, persistência, recorrência e backup", 
   await expect(
     page.getByRole("button", { name: /Marcar pago|Marcar recebido/ }),
   ).toHaveCount(0);
-  await page.locator(".chart-details summary").click();
-  await expect(page.locator(".chart-details thead")).toContainText("Entradas");
-  await expect(page.locator(".chart-details thead")).toContainText("Despesas");
-  await expect(page.locator(".chart-details thead")).toContainText("Sobra");
-  await expect(page.locator(".chart-details thead")).not.toContainText(
-    "Rendas realizadas",
-  );
-  await expect(page.locator(".chart-details thead")).not.toContainText(
-    "Gastos realizados",
-  );
-  await page.locator(".chart-details summary").click();
+  await expect(page.getByText("Ver valores do gráfico")).toHaveCount(0);
+  const janCol = page.locator(".evo-col.is-current");
+  await expect(janCol).toContainText("+3,8k");
+  await janCol.hover();
+  const chartTooltip = page.locator(".evo-tooltip");
+  await expect(chartTooltip).toBeVisible();
+  await expect(chartTooltip).toContainText("Entradas");
+  await expect(chartTooltip).toContainText("5.700,00");
+  await expect(chartTooltip).toContainText("Despesas");
+  await expect(chartTooltip).toContainText("1.939,90");
+  await expect(chartTooltip).toContainText("Sobra");
+  await expect(chartTooltip).toContainText("+R$ 3.760,10");
+  await page.locator(".evo-panel").screenshot({
+    path: testInfo.outputPath("chart-hover-desktop.png"),
+  });
+  const salarioRow = page
+    .locator(".entries-pie .pie-row")
+    .filter({ hasText: "Salário" });
+  await salarioRow.hover();
+  const pieCenter = page.locator(".entries-pie .pie-group").first().locator(".pie-center");
+  await expect(pieCenter).toContainText("88%");
+  await expect(pieCenter).toContainText("5.000,00");
+  await expect(page.locator(".evo-period-foot")).toContainText("Acumulado (6m)");
+  const mensaisChartLeft = await page.locator("#insights .chart-panel").nth(0).boundingBox();
+  const mensaisChartRight = await page.locator("#insights .chart-panel").nth(1).boundingBox();
+  const mensaisListLeft = await page.locator(".fixed-lists .fixed-list").nth(0).boundingBox();
+  const mensaisListRight = await page.locator(".fixed-lists .fixed-list").nth(1).boundingBox();
+  expect(mensaisChartLeft && mensaisChartRight && mensaisListLeft && mensaisListRight).toBeTruthy();
+  expect(Math.abs(mensaisChartLeft.height - mensaisChartRight.height)).toBeLessThanOrEqual(1);
+  expect(Math.abs(mensaisChartLeft.width - mensaisListLeft.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(mensaisChartRight.x - mensaisListRight.x)).toBeLessThanOrEqual(1);
+  await page.locator("#insights").screenshot({
+    path: testInfo.outputPath("charts-pair-desktop.png"),
+  });
   await page.screenshot({
     path: testInfo.outputPath("desktop.png"),
     fullPage: true,
@@ -207,6 +251,10 @@ test("fixos simples, pontuais separados, persistência, recorrência e backup", 
   await expect(page.locator(".fixed-remainder strong")).toContainText(
     "3.760,10",
   );
+  await expect(
+    page.getByRole("button", { name: "Expandir Despesas mensais", exact: true }),
+  ).toHaveAttribute("aria-expanded", "false");
+  await expandFixedList(page, "Despesas mensais");
   // Edição padrão ("Este mês e próximos") aplica no mês atual e nos seguintes
   await page
     .getByRole("button", { name: "Editar Aluguel", exact: true })
@@ -309,35 +357,7 @@ test("fixos simples, pontuais separados, persistência, recorrência e backup", 
     path: testInfo.outputPath("mobile.png"),
     fullPage: true,
   });
-  await page.getByRole("button", { name: "Backup", exact: true }).click();
-  dialog = page.getByRole("dialog");
-  await dialog.getByLabel("Selecionar backup JSON").setInputFiles({
-    name: "invalid.json",
-    mimeType: "application/json",
-    buffer: Buffer.from('{"version":1}'),
-  });
-  await expect(dialog.getByRole("alert")).toContainText("Backup inválido");
-  await expect(
-    dialog.getByRole("button", { name: "Confirmar substituição" }),
-  ).toHaveCount(0);
-  const downloadPromise = page.waitForEvent("download");
-  await dialog.getByRole("button", { name: "Exportar backup JSON" }).click();
-  const download = await downloadPromise;
-  const path = await download.path();
-  await dialog.getByLabel("Selecionar backup JSON").setInputFiles(path);
-  await expect(
-    dialog.getByRole("heading", { name: "Substituir todos os dados?" }),
-  ).toBeVisible();
-  await dialog.getByRole("button", { name: "Cancelar importação" }).click();
-  await expect(
-    dialog.getByRole("heading", { name: "Substituir todos os dados?" }),
-  ).toHaveCount(0);
-  await dialog.getByLabel("Selecionar backup JSON").setInputFiles(path);
-  await dialog.getByRole("button", { name: "Confirmar substituição" }).click();
-  await expect(page.getByRole("dialog")).not.toBeVisible();
-  await expect(page.locator(".fixed-remainder strong")).toContainText(
-    "3.760,10",
-  );
+  await expect(page.getByRole("button", { name: "Backup", exact: true })).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 test("conflito entre abas preserva a primeira gravação", async ({
@@ -365,6 +385,7 @@ test("conflito entre abas preserva a primeira gravação", async ({
     .click();
   await expect(dialog.getByRole("alert")).toContainText("outra aba");
   await other.reload();
+  await expandFixedList(other, "Despesas mensais");
   await expect(
     other.getByRole("button", { name: "Editar Internet", exact: true }),
   ).toBeVisible();
@@ -420,10 +441,12 @@ test("categorias com cor, controles próprios e pizza com todos os nomes", async
   await page
     .getByRole("button", { name: "Por categoria", exact: true })
     .click();
+  await expandFixedList(page, "Despesas mensais");
   await expect(
     page.locator(".fixed-list .category-badge").filter({ hasText: "Pets" }),
   ).toHaveCSS("--badge-color", "#84d7ba");
   await page.reload();
+  await expandFixedList(page, "Despesas mensais");
   await expect(
     page.locator(".fixed-list .category-badge").filter({ hasText: "Pets" }),
   ).toBeVisible();
@@ -480,6 +503,7 @@ test("categorias dos fixos podem ser editadas e excluídas; pontuais não pedem 
 }, testInfo) => {
   await page.goto("/");
   await addFixed(page, "Ração", "85,90", "expense", "Alimentação");
+  await expandFixedList(page, "Despesas mensais");
   await page.getByRole("button", { name: "Editar Ração", exact: true }).click();
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("button", { name: "Editar categoria" }).click();
@@ -498,6 +522,7 @@ test("categorias dos fixos podem ser editadas e excluídas; pontuais não pedem 
     "Animais",
   );
   await page.reload();
+  await expandFixedList(page, "Despesas mensais");
   await page.getByRole("button", { name: "Editar Ração", exact: true }).click();
   await dialog.getByRole("button", { name: "Excluir categoria" }).click();
   await expect(dialog.getByText(/Os lançamentos que usam esta categoria/)).toBeVisible();
@@ -586,10 +611,36 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
             name: "ELO GRAFITE PRIME",
             format: "card",
             subtype: "CREDIT_CARD",
+            brand: "Elo",
             number: "xxxx9941",
             balance: 209774,
             creditLimit: 500000,
             availableCreditLimit: 290226,
+            balanceDueDate: (() => {
+              const d = new Date();
+              d.setDate(d.getDate() + 12);
+              return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+            })(),
+            minimumPayment: 0,
+            bills: [
+              {
+                id: "bill-bra-cur",
+                dueDate: (() => {
+                  const d = new Date();
+                  d.setDate(d.getDate() + 12);
+                  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+                })(),
+                closingDate: `${month}-01`,
+                totalAmount: 0,
+                minimumPaymentAmount: 0,
+              },
+              {
+                id: "bill-bra-prev",
+                dueDate: "2026-11-10",
+                totalAmount: 185000,
+                paidAmount: 185000,
+              },
+            ],
           },
           {
             id: "acc-nu-card",
@@ -598,10 +649,28 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
             name: "gold",
             format: "card",
             subtype: "CREDIT_CARD",
+            brand: "Mastercard",
             number: "xxxx1191",
             balance: 899016,
             creditLimit: 950000,
             availableCreditLimit: 50984,
+            balanceDueDate: (() => {
+              const d = new Date();
+              d.setDate(d.getDate() + 3);
+              return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+            })(),
+            bills: [
+              {
+                id: "bill-nu-cur",
+                dueDate: (() => {
+                  const d = new Date();
+                  d.setDate(d.getDate() + 3);
+                  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+                })(),
+                closingDate: `${month}-01`,
+                totalAmount: 45677,
+              },
+            ],
           },
         ],
         transactions: [
@@ -639,15 +708,46 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
   await page.goto("/");
   await page.getByRole("button", { name: "Pontuais", exact: true }).click();
 
-  // Visão geral Open Finance: soma das contas bancárias e resumo de cartões
+  // Visão geral Open Finance: soma das contas bancárias e fatura real do mês (sem somar parcelas futuras no hero)
   const accountsOverview = page.locator(".of-overview");
   await expect(accountsOverview).toBeVisible();
   await expect(accountsOverview.locator(".of-card .balance-number").first()).toContainText(
     "1.535,00",
   );
+  await expect(accountsOverview.locator(".of-card-hero")).toContainText("456,77");
+  await expect(accountsOverview.locator(".of-card-hero")).not.toContainText("11.087,90");
   await expect(accountsOverview).toContainText("2 contas");
-  await expect(accountsOverview).toContainText("76% utilizado");
-  await expect(accountsOverview).toContainText("Limite:");
+  await expect(accountsOverview).toContainText("76% comprometido");
+  await expect(accountsOverview).toContainText("11.087,90");
+  await expect(accountsOverview).toContainText("Vence em 3d");
+  await expect(accountsOverview).toContainText("Fatura zerada");
+  await expect(accountsOverview).toContainText("Total c/ parcelas:");
+
+  // Seção individual de Faturas por banco logo abaixo do resumo
+  const bankBillsSection = accountsOverview.locator(".of-bank-bills-section");
+  await expect(bankBillsSection).toBeVisible();
+  await expect(bankBillsSection).toContainText("Faturas por banco");
+  const bankBillCards = bankBillsSection.locator(".of-bank-bill-card");
+  await expect(bankBillCards).toHaveCount(2);
+
+  const nuBillCard = bankBillCards.nth(0);
+  await expect(nuBillCard).toContainText("Nubank");
+  await expect(nuBillCard).toContainText("Gold");
+  await expect(nuBillCard).toContainText("456,77");
+  await expect(nuBillCard).toContainText("8.990,16");
+  await expect(nuBillCard).toContainText("Parcelas futuras:");
+  await expect(nuBillCard).toContainText("Vencimento:");
+  await expect(nuBillCard).toContainText("Fechamento:");
+  await expect(nuBillCard).toContainText("95% do limite comprometido");
+  await expect(nuBillCard).toContainText("Sem histórico anterior retornado pelo banco");
+
+  const braBillCard = bankBillCards.nth(1);
+  await expect(braBillCard).toContainText("Bradesco");
+  await expect(braBillCard).toContainText("Elo Grafite Prime");
+  await expect(braBillCard).toContainText("0,00");
+  await expect(braBillCard).toContainText("2.097,74");
+  await expect(braBillCard).toContainText("Fatura zerada");
+  await expect(braBillCard).toContainText("42% do limite comprometido");
 
   // Expande Bradesco para ver os subtipos das contas
   await accountsOverview.getByRole("button", { name: /Bradesco/ }).click();
@@ -657,13 +757,48 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
   await expect(page.locator(".entries-table")).toContainText("Bradesco · conta");
   await expect(page.locator(".entries-table")).toContainText("Nubank · cartão");
 
-  await page.screenshot({ path: testInfo.outputPath("pontuais-desktop.png") });
+  const pontuaisChartLeft = await page.locator(".charts-grid .chart-panel").nth(0).boundingBox();
+  const pontuaisChartRight = await page.locator(".charts-grid .chart-panel").nth(1).boundingBox();
+  const upperCardLeft = await accountsOverview.locator(".accounts-grid .of-card").nth(0).boundingBox();
+  const upperCardRight = await accountsOverview.locator(".accounts-grid .of-card").nth(1).boundingBox();
+  const billCardLeft = await bankBillsSection.locator(".of-bank-bill-card").nth(0).boundingBox();
+  const billCardRight = await bankBillsSection.locator(".of-bank-bill-card").nth(1).boundingBox();
+  expect(
+    pontuaisChartLeft &&
+      pontuaisChartRight &&
+      upperCardLeft &&
+      upperCardRight &&
+      billCardLeft &&
+      billCardRight,
+  ).toBeTruthy();
+  expect(Math.abs(pontuaisChartLeft.height - pontuaisChartRight.height)).toBeLessThanOrEqual(1);
+  expect(Math.abs(pontuaisChartLeft.width - upperCardLeft.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(pontuaisChartRight.x - upperCardRight.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(pontuaisChartLeft.width - billCardLeft.width)).toBeLessThanOrEqual(1);
+  expect(Math.abs(pontuaisChartRight.x - billCardRight.x)).toBeLessThanOrEqual(1);
+
+  await page.screenshot({ path: testInfo.outputPath("pontuais-desktop.png"), fullPage: true });
+
+  await braBillCard.locator("summary").click();
+  await expect(braBillCard.locator(".of-past-bills")).toContainText("1.850,00");
+  await expect(braBillCard.locator(".of-past-bills")).toContainText("Paga");
 
   await page.getByRole("button", { name: "Open Finance", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Open Finance · Meu Pluggy" });
   await expect(dialog).toContainText("2 conexões configuradas");
+  await expect(dialog.locator(".of-modal-kpis")).toContainText("Em conta");
+  await expect(dialog.locator(".of-modal-kpis")).toContainText("Faturas do mês");
+  await expect(dialog.locator(".of-modal-kpis")).toContainText("456,77");
+  await expect(dialog.locator(".of-modal-kpis")).toContainText("Saldo após faturas");
+  await expect(dialog.locator(".of-modal-kpis")).toContainText("1.078,23");
+  await expect(dialog).toContainText("Faturas e cartões");
+  await expect(dialog).toContainText("Comprometido (c/ parcelas)");
+  await expect(dialog).toContainText("8.990,16");
+  await expect(dialog).toContainText("Fechamento");
+  await expect(dialog).toContainText("Vence em 3d");
   await expect(dialog).toContainText("Bradesco");
   await expect(dialog).toContainText("Nubank");
+  await page.screenshot({ path: testInfo.outputPath("open-finance-modal-desktop.png") });
   await dialog.getByRole("button", { name: "Sincronizar agora", exact: true }).click();
   await expect(dialog).toContainText("Nenhum lançamento novo encontrado");
   await dialog.getByRole("button", { name: "Fechar" }).click();
@@ -674,13 +809,12 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
       page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
     )
     .toBe(true);
-  await page.screenshot({ path: testInfo.outputPath("pontuais-mobile.png") });
+  await page.screenshot({ path: testInfo.outputPath("pontuais-mobile.png"), fullPage: true });
 });
 
 test("modo nuvem Neon com proteção por senha, persistência, conflito e logout", async ({
   page,
 }, testInfo) => {
-  const month = new Date().toISOString().slice(0, 7);
   let authenticated = false;
   let serverRevision = 0;
   let forceConflict = false;
@@ -809,39 +943,7 @@ test("modo nuvem Neon com proteção por senha, persistência, conflito e logout
   expect(putRevisions[0]).toBe(0);
   expect(serverRevision).toBe(1);
   expect(serverData.entries[0].description).toBe("Freela nuvem");
-
-  // Restaura Backup JSON direto para o banco Neon mockado
-  await page.getByRole("button", { name: "Backup", exact: true }).click();
-  const backupDialog = page.getByRole("dialog", { name: "Seu dinheiro. Seus dados." });
-  await expect(backupDialog).toContainText("banco na nuvem (Neon)");
-  const backupJson = JSON.stringify({
-    version: 2,
-    initialBalance: 250000,
-    invoices: [],
-    imports: [],
-    entries: [
-      {
-        id: "backup-1",
-        description: "Salário migrado",
-        amount: 450000,
-        date: `${month}-01`,
-        type: "income",
-        status: "planned",
-        category: "Salário",
-        recurring: true,
-      },
-    ],
-    overrides: {},
-  });
-  await backupDialog.getByLabel("Selecionar backup JSON", { exact: true }).setInputFiles({
-    name: "backup-prod.json",
-    mimeType: "application/json",
-    buffer: Buffer.from(backupJson, "utf8"),
-  });
-  await backupDialog.getByRole("button", { name: "Confirmar substituição", exact: true }).click();
-  await expect(backupDialog).not.toBeVisible();
-  expect(serverRevision).toBe(2);
-  expect(serverData.entries[0].description).toBe("Salário migrado");
+  await expect(page.getByRole("button", { name: "Backup", exact: true })).toHaveCount(0);
 
   // Conflito de revisão (409) mostra erro claro sem travar
   forceConflict = true;

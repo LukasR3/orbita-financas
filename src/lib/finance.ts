@@ -94,6 +94,14 @@ export type PluggyOrigin = {
   format: "account" | "card";
 };
 export type Origin = CsvOrigin | PluggyOrigin;
+export type OpenFinanceBill = {
+  id: string;
+  dueDate: string;
+  closingDate?: string;
+  totalAmount: number;
+  minimumPaymentAmount?: number;
+  paidAmount?: number;
+};
 export type OpenFinanceAccount = {
   id: string;
   itemId: string;
@@ -103,8 +111,13 @@ export type OpenFinanceAccount = {
   balance: number;
   subtype?: string;
   number?: string;
+  brand?: string;
   creditLimit?: number;
   availableCreditLimit?: number;
+  balanceDueDate?: string;
+  balanceCloseDate?: string;
+  minimumPayment?: number;
+  bills?: OpenFinanceBill[];
   lastUpdatedAt?: string;
 };
 export type OpenFinanceState = {
@@ -765,6 +778,7 @@ export function validateBankData(d: Ledger) {
           Math.abs(a.balance) > 100_000_000_000 ||
           (a.subtype !== undefined && !str(a.subtype, 80)) ||
           (a.number !== undefined && !str(a.number, 80)) ||
+          (a.brand !== undefined && !str(a.brand, 60)) ||
           (a.creditLimit !== undefined &&
             (!Number.isSafeInteger(a.creditLimit) ||
               a.creditLimit < 0 ||
@@ -772,6 +786,34 @@ export function validateBankData(d: Ledger) {
           (a.availableCreditLimit !== undefined &&
             (!Number.isSafeInteger(a.availableCreditLimit) ||
               Math.abs(a.availableCreditLimit) > 100_000_000_000)) ||
+          (a.balanceDueDate !== undefined && !validDate(a.balanceDueDate)) ||
+          (a.balanceCloseDate !== undefined &&
+            !validDate(a.balanceCloseDate)) ||
+          (a.minimumPayment !== undefined &&
+            (!Number.isSafeInteger(a.minimumPayment) ||
+              a.minimumPayment < 0 ||
+              a.minimumPayment > 100_000_000_000)) ||
+          (a.bills !== undefined &&
+            (!Array.isArray(a.bills) ||
+              a.bills.length > 48 ||
+              a.bills.some(
+                (b) =>
+                  !b ||
+                  typeof b !== "object" ||
+                  !str(b.id, 160) ||
+                  !validDate(b.dueDate) ||
+                  (b.closingDate !== undefined && !validDate(b.closingDate)) ||
+                  !Number.isSafeInteger(b.totalAmount) ||
+                  Math.abs(b.totalAmount) > 100_000_000_000 ||
+                  (b.minimumPaymentAmount !== undefined &&
+                    (!Number.isSafeInteger(b.minimumPaymentAmount) ||
+                      b.minimumPaymentAmount < 0 ||
+                      b.minimumPaymentAmount > 100_000_000_000)) ||
+                  (b.paidAmount !== undefined &&
+                    (!Number.isSafeInteger(b.paidAmount) ||
+                      b.paidAmount < 0 ||
+                      b.paidAmount > 100_000_000_000)),
+              ))) ||
           (a.lastUpdatedAt !== undefined &&
             (typeof a.lastUpdatedAt !== "string" ||
               !Number.isFinite(Date.parse(a.lastUpdatedAt)))),

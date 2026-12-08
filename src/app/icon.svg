@@ -1,0 +1,52 @@
+<svg width="48" height="48" viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <radialGradient id="tileBg" cx="30%" cy="20%" r="85%">
+      <stop offset="0%" stop-color="#1e172d"/>
+      <stop offset="100%" stop-color="#0d0b14"/>
+    </radialGradient>
+    <radialGradient id="planetGrad" cx="32%" cy="26%" r="76%">
+      <stop offset="0%" stop-color="#c7ffe6"/>
+      <stop offset="34%" stop-color="#4ad49a"/>
+      <stop offset="72%" stop-color="#207d65"/>
+      <stop offset="100%" stop-color="#122430"/>
+    </radialGradient>
+    <linearGradient id="backRing" x1="0%" y1="50%" x2="100%" y2="50%">
+      <stop offset="0%" stop-color="#6a46c2"/>
+      <stop offset="55%" stop-color="#a884f5"/>
+      <stop offset="100%" stop-color="#dfd0ff"/>
+    </linearGradient>
+    <linearGradient id="frontRing" x1="0%" y1="40%" x2="100%" y2="60%">
+      <stop offset="0%" stop-color="#8b5cf6"/>
+      <stop offset="50%" stop-color="#c4adff"/>
+      <stop offset="100%" stop-color="#f4eeff"/>
+    </linearGradient>
+    <radialGradient id="satGrad" cx="32%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#ffffff"/>
+      <stop offset="45%" stop-color="#dfd0ff"/>
+      <stop offset="100%" stop-color="#9466f5"/>
+    </radialGradient>
+    <clipPath id="planetClip">
+      <circle cx="22.8" cy="25.2" r="9.4"/>
+    </clipPath>
+  </defs>
+
+  <rect x="1.5" y="1.5" width="45" height="45" rx="12" fill="url(#tileBg)" stroke="#35284e" stroke-width="1.5"/>
+
+  <g transform="rotate(-28 22.8 25.2)">
+    <path d="M 5.3 25.2 A 17.5 6.4 0 0 1 40.3 25.2" stroke="url(#backRing)" stroke-width="2.6" stroke-linecap="round" opacity="0.8"/>
+  </g>
+
+  <circle cx="22.8" cy="25.2" r="9.4" fill="url(#planetGrad)"/>
+
+  <g clip-path="url(#planetClip)">
+    <g transform="rotate(-28 22.8 25.2)">
+      <path d="M 5.3 26.4 A 17.5 6.4 0 0 0 40.3 26.4" stroke="#09070e" stroke-width="4.2" opacity="0.46"/>
+    </g>
+  </g>
+
+  <g transform="rotate(-28 22.8 25.2)">
+    <path d="M 5.3 25.2 A 17.5 6.4 0 0 0 40.3 25.2" stroke="url(#frontRing)" stroke-width="3.2" stroke-linecap="round"/>
+    <circle cx="37.1" cy="21.5" r="4.1" fill="#0d0b14"/>
+    <circle cx="37.1" cy="21.5" r="2.8" fill="url(#satGrad)"/>
+  </g>
+</svg>

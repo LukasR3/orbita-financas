@@ -3,8 +3,11 @@ import { test } from "node:test";
 import { balances, emptyLedger, validateBackup, type OpenFinanceAccount } from "../src/lib/finance.ts";
 import {
   classifyPluggyTransaction,
+  daysBetweenISO,
   detectKnownInstitution,
   formatAccountSubtype,
+  formatCardDisplayName,
+  formatDueBadge,
   formatMaskedNumber,
   formatPluggyDescription,
   groupBankAccounts,
@@ -12,7 +15,9 @@ import {
   institutionTheme,
   mergePluggySync,
   reclassifyOptions,
+  summarizeCardBillForMonth,
   summarizeCreditCards,
+  summarizeOpenFinanceOverview,
   type PluggyNormalizedTransaction,
   type PluggySyncPayload,
 } from "../src/lib/open-finance.ts";
@@ -366,6 +371,12 @@ test("agrupa contas por banco, resume cartões e formata subtipos", () => {
   assert.equal(institutionTheme("Nubank").short, "Nu");
   assert.equal(institutionTheme("Bradesco").short, "Br");
 
+  assert.equal(formatCardDisplayName("gold"), "Gold");
+  assert.equal(formatCardDisplayName("ELO GRAFITE PRIME"), "Elo Grafite Prime");
+  assert.equal(formatCardDisplayName("Nubank Ultravioleta"), "Nubank Ultravioleta");
+  assert.equal(formatCardDisplayName("CARTÃO XP VIP"), "Cartão XP VIP");
+  assert.equal(formatCardDisplayName("   "), "Cartão");
+
   const accounts: OpenFinanceAccount[] = [
     {
       id: "bra-1",
@@ -439,16 +450,200 @@ test("agrupa contas por banco, resume cartões e formata subtipos", () => {
   assert.equal(cardSummary.utilizationPct, 76);
   assert.equal(cardSummary.cards[0].name, "gold");
 
-  // validateBackup preserva subtype, number, creditLimit e availableCreditLimit
+  // validateBackup preserva subtype, number, creditLimit, availableCreditLimit e faturas (bills)
+  const cardAccountsWithBills: OpenFinanceAccount[] = [
+    ...accounts.slice(0, 3),
+    {
+      ...accounts[3],
+      brand: "Elo",
+      balanceDueDate: "2026-12-10",
+      minimumPayment: 31500,
+      bills: [
+        {
+          id: "bill-bra-12",
+          dueDate: "2026-12-10",
+          totalAmount: 209774,
+          minimumPaymentAmount: 31500,
+        },
+        {
+          id: "bill-bra-11",
+          dueDate: "2026-11-10",
+          totalAmount: 185000,
+          paidAmount: 185000,
+        },
+      ],
+    },
+    {
+      ...accounts[4],
+      brand: "Mastercard",
+      balanceDueDate: "2026-12-20",
+      bills: [
+        {
+          id: "bill-nu-12",
+          dueDate: "2026-12-20",
+          totalAmount: 899016,
+          paidAmount: 200000,
+        },
+      ],
+    },
+  ];
   const ledger = emptyLedger();
   ledger.openFinance = {
     lastSyncedAt: "2026-12-07T18:00:00Z",
     seenIds: [],
-    accounts,
+    accounts: cardAccountsWithBills,
   };
   const restored = validateBackup(JSON.parse(JSON.stringify(ledger)));
   assert.equal(restored.openFinance?.accounts[0].subtype, "CHECKING_ACCOUNT");
   assert.equal(restored.openFinance?.accounts[3].creditLimit, 500000);
   assert.equal(restored.openFinance?.accounts[3].availableCreditLimit, 290226);
   assert.equal(restored.openFinance?.accounts[3].number, "xxxx9941");
+  assert.equal(restored.openFinance?.accounts[3].balanceDueDate, "2026-12-10");
+  assert.equal(restored.openFinance?.accounts[3].bills?.length, 2);
+  assert.equal(restored.openFinance?.accounts[4].bills?.[0].paidAmount, 200000);
+
+  // Cálculo de vencimento de faturas, faltante e saldo líquido após faturas
+  assert.equal(daysBetweenISO("2026-12-07", "2026-12-10"), 3);
+  assert.equal(daysBetweenISO("2026-12-07", "2026-12-05"), -2);
+  assert.equal(formatDueBadge("2026-12-07", 0, "due_soon"), "Vence hoje · 07/12");
+  assert.equal(formatDueBadge("2026-12-08", 1, "due_soon"), "Vence amanhã · 08/12");
+
+  const braSummary = summarizeCardBillForMonth(
+    cardAccountsWithBills[3],
+    "2026-12",
+    "2026-12-07",
+  );
+  assert.equal(braSummary.status, "due_soon");
+  assert.equal(braSummary.dueInDays, 3);
+  assert.equal(braSummary.badgeLabel, "Vence em 3d · 10/12");
+  assert.equal(braSummary.remainingToPay, 209774);
+
+  const paidMonthSummary = summarizeCardBillForMonth(
+    cardAccountsWithBills[3],
+    "2026-11",
+    "2026-12-07",
+  );
+  assert.equal(paidMonthSummary.status, "paid");
+  assert.equal(paidMonthSummary.remainingToPay, 0);
+  assert.equal(paidMonthSummary.badgeLabel, "Fatura paga · 10/11");
+
+  const ov = summarizeOpenFinanceOverview(
+    cardAccountsWithBills,
+    "2026-12",
+    "2026-12-07",
+  );
+  assert.equal(ov.cardBills.length, 2);
+  // Ordenado por vencimento mais próximo primeiro (Bradesco 10/12 antes de Nubank 20/12)
+  assert.equal(ov.cardBills[0].card.institution, "Bradesco");
+  assert.equal(ov.nextDue?.card.institution, "Bradesco");
+  // Bradesco: 209774 + Nubank restante: (899016 - 200000) = 908790
+  assert.equal(ov.monthBillsRemaining, 908790);
+  // Em conta (84998) - faturas restantes (908790) = -823792
+  assert.equal(ov.netAfterCards, -823792);
+});
+
+test("separa fatura do mês do limite comprometido com parcelas futuras e fatura zerada", () => {
+  const accounts: OpenFinanceAccount[] = [
+    {
+      id: "nu-chk",
+      itemId: "item-nu",
+      institution: "Nubank",
+      name: "Nubank",
+      format: "account",
+      subtype: "CHECKING_ACCOUNT",
+      balance: 81498,
+    },
+    {
+      id: "bra-chk",
+      itemId: "item-bra",
+      institution: "Bradesco",
+      name: "Bradesco",
+      format: "account",
+      subtype: "CHECKING_ACCOUNT",
+      balance: 3500,
+    },
+    {
+      id: "card-bra",
+      itemId: "item-bra",
+      institution: "Bradesco",
+      name: "ELO GRAFITE PRIME",
+      format: "card",
+      subtype: "CREDIT_CARD",
+      number: "xxxx9941",
+      balance: 209774,
+      creditLimit: 550000,
+      availableCreditLimit: 340226,
+      balanceDueDate: "2026-12-10",
+      bills: [
+        {
+          id: "bill-bra-12",
+          dueDate: "2026-12-10",
+          closingDate: "2026-11-25",
+          totalAmount: 0,
+          minimumPaymentAmount: 0,
+        },
+      ],
+    },
+    {
+      id: "card-nu",
+      itemId: "item-nu",
+      institution: "Nubank",
+      name: "gold",
+      format: "card",
+      subtype: "CREDIT_CARD",
+      number: "xxxx1191",
+      balance: 899016,
+      creditLimit: 900000,
+      availableCreditLimit: 984,
+      balanceDueDate: "2026-12-08",
+      bills: [
+        {
+          id: "bill-nu-12",
+          dueDate: "2026-12-08",
+          closingDate: "2026-12-01",
+          totalAmount: 45677,
+          minimumPaymentAmount: 6851,
+        },
+      ],
+    },
+  ];
+
+  const ledger = emptyLedger();
+  ledger.openFinance = {
+    lastSyncedAt: "2026-12-07T23:00:00Z",
+    seenIds: [],
+    accounts,
+  };
+  const restored = validateBackup(JSON.parse(JSON.stringify(ledger)));
+  assert.equal(restored.openFinance?.accounts[3].bills?.[0].closingDate, "2026-12-01");
+
+  const ov = summarizeOpenFinanceOverview(
+    restored.openFinance!.accounts,
+    "2026-12",
+    "2026-12-07",
+  );
+  // Nubank tem fatura com valor (>0), então vem antes da fatura zerada do Bradesco
+  assert.equal(ov.cardBills[0].card.institution, "Nubank");
+  assert.equal(ov.cardBills[0].hasMonthBill, true);
+  assert.equal(ov.cardBills[0].billAmount, 45677);
+  assert.equal(ov.cardBills[0].committedBalance, 899016);
+  assert.equal(ov.cardBills[0].futureInstallmentsBalance, 899016 - 45677);
+  assert.equal(ov.cardBills[0].closingDate, "2026-12-01");
+  assert.equal(ov.cardBills[0].badgeLabel, "Vence amanhã · 08/12");
+
+  assert.equal(ov.cardBills[1].card.institution, "Bradesco");
+  assert.equal(ov.cardBills[1].hasMonthBill, true);
+  assert.equal(ov.cardBills[1].status, "zero");
+  assert.equal(ov.cardBills[1].billAmount, 0);
+  assert.equal(ov.cardBills[1].committedBalance, 209774);
+  assert.equal(ov.cardBills[1].futureInstallmentsBalance, 209774);
+  assert.equal(ov.cardBills[1].badgeLabel, "Fatura zerada · 10/12");
+
+  assert.equal(ov.hasAnyRealBill, true);
+  assert.equal(ov.monthBillsTotal, 45677);
+  assert.equal(ov.monthBillsRemaining, 45677);
+  assert.equal(ov.totalCommittedLimit, 1108790);
+  assert.equal(ov.nextDue?.card.institution, "Nubank");
+  // Em conta (849,98) - fatura do mês (456,77) = +393,21
+  assert.equal(ov.netAfterCards, 84998 - 45677);
 });

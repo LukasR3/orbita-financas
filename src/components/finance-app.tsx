@@ -27,7 +27,6 @@ import {
   saveRecurringFromMonth,
   todayISO,
   validDate,
-  validateBackup,
   type Classification,
   type Entry,
   type Ledger,
@@ -44,6 +43,8 @@ import { Select, Calendar, CategoryPicker, Badge } from "./controls";
 import { EntriesPie } from "./entries-pie";
 import { OpenFinancePanel } from "./open-finance";
 import { AccountsOverview } from "./accounts-overview";
+import { MonthlyEvolutionChart } from "./monthly-evolution-chart";
+import { OrbitaLogo } from "./orbita-logo";
 import {
   mergePluggySync,
   reclassifyOptions,
@@ -58,27 +59,25 @@ function Icon({
     | "plus"
     | "grid"
     | "list"
-    | "chart"
-    | "backup"
     | "settings"
     | "arrow"
     | "close"
     | "sync"
     | "lock"
-    | "logout";
+    | "logout"
+    | "chevron";
 }) {
   const paths = {
     plus: "M12 5v14M5 12h14",
     grid: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
     list: "M8 6h13M8 12h13M8 18h13M3 6h1M3 12h1M3 18h1",
-    chart: "M4 20V10M12 20V4M20 20v-7",
-    backup: "M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5",
     settings: "M4 7h16M4 17h16M8 4v6M16 14v6",
     arrow: "M7 17 17 7M7 7h10v10",
     close: "m6 6 12 12M6 18 18 6",
     sync: "M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8M3 3v5h5M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16M16 16h5v5",
     lock: "M5 11h14v10H5zM8 11V7a4 4 0 0 1 8 0v4",
     logout: "M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4M16 17l5-5-5-5M21 12H9",
+    chevron: "m6 9 6 6 6-6",
   };
   return (
     <svg
@@ -99,10 +98,12 @@ function Icon({
 function Modal({
   title,
   onClose,
+  className,
   children,
 }: {
   title: string;
   onClose: () => void;
+  className?: string;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null);
@@ -114,6 +115,7 @@ function Modal({
   return (
     <dialog
       ref={ref}
+      className={className}
       onCancel={(event) => {
         event.preventDefault();
         onClose();
@@ -147,7 +149,6 @@ type Panel =
   | "entry"
   | "fixed"
   | "settings"
-  | "backup"
   | "open-finance"
   | null;
 type SortOrder = "date-desc" | "date-asc" | "amount-desc" | "amount-asc";
@@ -172,9 +173,12 @@ export default function FinanceApp() {
     [type, setType] = useState(""),
     [status, setStatus] = useState("");
   const [sortOrder, setSortOrder] = useState<SortOrder>("date-desc");
-  const [pending, setPending] = useState<Ledger | null>(null),
-    [deleting, setDeleting] = useState<Occurrence | null>(null),
-    [section, setSection] = useState("overview");
+  const [deleting, setDeleting] = useState<Occurrence | null>(null),
+    [section, setSection] = useState("overview"),
+    [expandedFixedLists, setExpandedFixedLists] = useState<{
+      income: boolean;
+      expense: boolean;
+    }>({ income: false, expense: false });
   const [ofStatus, setOfStatus] = useState<PluggyStatusResponse | null>(null),
     [ofStatusError, setOfStatusError] = useState(""),
     [ofSyncing, setOfSyncing] = useState(false),
@@ -451,7 +455,6 @@ export default function FinanceApp() {
     if (!busy) {
       setPanel(null);
       setEditing(null);
-      setPending(null);
       setError("");
     }
   };
@@ -679,43 +682,12 @@ export default function FinanceApp() {
       setError(e instanceof Error ? e.message : "Não foi possível salvar.");
     }
   }
-  async function importFile(file?: File) {
-    if (!file) return;
-    try {
-      if (file.size > 5_000_000)
-        throw new Error("O arquivo deve ter no máximo 5 MB.");
-      const value = validateBackup(JSON.parse(await file.text()));
-      setPending(value);
-      setError("");
-    } catch (e) {
-      setPending(null);
-      setError(
-        e instanceof SyntaxError
-          ? "O arquivo não contém JSON válido. Escolha um backup exportado pela Órbita."
-          : e instanceof Error
-            ? e.message
-            : "Falha ao ler o arquivo.",
-      );
-    }
-  }
-  function exportFile() {
-    if (!data) return;
-    const url = URL.createObjectURL(
-      new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }),
-    );
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "orbita-backup-" + today + ".json";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-    setNotice("Backup exportado. Guarde o arquivo em um local seguro.");
-  }
   if (authLocked)
     return (
       <main className="auth-screen">
         <div className="auth-card">
           <div className="brand">
-            <span className="brand-symbol" aria-hidden="true" />
+            <OrbitaLogo size={38} />
             Órbita
           </div>
           <div className="auth-head">
@@ -757,7 +729,7 @@ export default function FinanceApp() {
     return (
       <main className="loading">
         <div className="brand">
-          <span className="brand-symbol" aria-hidden="true" />
+          <OrbitaLogo size={38} />
           Órbita
         </div>
         <p role={error ? "alert" : "status"}>
@@ -815,13 +787,6 @@ export default function FinanceApp() {
       month: m,
       ...balances(scopedData, today, m),
     }));
-  const max = Math.max(
-    1,
-    ...stats.flatMap((s) => [
-      s.income + s.plannedIncome,
-      s.expense + s.plannedExpense,
-    ]),
-  );
   const categoryList = categoryOptions(data);
   const badge = (name: string) => (
     <Badge
@@ -866,7 +831,7 @@ export default function FinanceApp() {
     <div className="app-shell">
       <header className="topbar">
         <Link href="/" className="brand" aria-label="Órbita início">
-          <span className="brand-symbol" aria-hidden="true" />
+          <OrbitaLogo size={34} />
           Órbita
         </Link>
         <nav aria-label="Navegação principal">
@@ -885,10 +850,6 @@ export default function FinanceApp() {
               {label}
             </button>
           ))}
-          <button onClick={() => setPanel("backup")}>
-            <Icon name="backup" />
-            Backup
-          </button>
           {authEnabled && (
             <button type="button" onClick={() => void handleLogout()}>
               <Icon name="logout" />
@@ -1121,17 +1082,53 @@ export default function FinanceApp() {
                             a.description.localeCompare(b.description, "pt-BR"),
                         );
                       const listTotal = items.reduce((a, e) => a + e.amount, 0);
+                      const isExpanded = expandedFixedLists[kind];
+                      const listTitle =
+                        kind === "income"
+                          ? "Entradas mensais"
+                          : "Despesas mensais";
                       return (
-                        <section className="fixed-list" key={kind}>
+                        <section
+                          className={
+                            "fixed-list" + (isExpanded ? "" : " is-collapsed")
+                          }
+                          key={kind}
+                        >
                           <div className="section-heading">
-                            <div className="fixed-list-title">
-                              <h2>
-                                {kind === "income"
-                                  ? "Entradas mensais"
-                                  : "Despesas mensais"}
-                              </h2>
+                            <button
+                              type="button"
+                              className="fixed-list-toggle"
+                              aria-expanded={isExpanded}
+                              aria-label={`${isExpanded ? "Recolher" : "Expandir"} ${listTitle}`}
+                              onClick={() =>
+                                setExpandedFixedLists((prev) => ({
+                                  ...prev,
+                                  [kind]: !prev[kind],
+                                }))
+                              }
+                            >
+                              <span
+                                className={
+                                  "fixed-list-chevron" +
+                                  (isExpanded ? " is-open" : "")
+                                }
+                                aria-hidden="true"
+                              >
+                                <Icon name="chevron" />
+                              </span>
+                              <h2>{listTitle}</h2>
                               <span className="count">{items.length}</span>
-                            </div>
+                              {!isExpanded && listTotal > 0 && (
+                                <span
+                                  className={
+                                    "fixed-list-subtotal" +
+                                    (kind === "income" ? " income" : "")
+                                  }
+                                >
+                                  {money(listTotal)}
+                                </span>
+                              )}
+                            </button>
                             <button
                               type="button"
                               className="list-add-button"
@@ -1146,90 +1143,91 @@ export default function FinanceApp() {
                               Nova
                             </button>
                           </div>
-                          {items.length ? (
-                            <ul>
-                              {items.map((item) => {
-                                const source = sourceMap.get(item.sourceId);
-                                const inst = source
-                                  ? installmentInfo(source, month)
-                                  : null;
-                                const share =
-                                  items.length > 1 && listTotal > 0
-                                    ? Math.round((item.amount / listTotal) * 100)
+                          {isExpanded &&
+                            (items.length ? (
+                              <ul>
+                                {items.map((item) => {
+                                  const source = sourceMap.get(item.sourceId);
+                                  const inst = source
+                                    ? installmentInfo(source, month)
                                     : null;
-                                return (
-                                  <li key={item.key} className="fixed-row">
-                                    <div className="fixed-item-info">
-                                      <strong>{item.description}</strong>
-                                      <div className="fixed-item-meta">
-                                        {badge(item.category)}
-                                        {inst && (
-                                          <span
-                                            className={
-                                              "installment-pill" +
-                                              (inst.current === inst.total
-                                                ? " is-final"
-                                                : "")
+                                  const share =
+                                    items.length > 1 && listTotal > 0
+                                      ? Math.round((item.amount / listTotal) * 100)
+                                      : null;
+                                  return (
+                                    <li key={item.key} className="fixed-row">
+                                      <div className="fixed-item-info">
+                                        <strong>{item.description}</strong>
+                                        <div className="fixed-item-meta">
+                                          {badge(item.category)}
+                                          {inst && (
+                                            <span
+                                              className={
+                                                "installment-pill" +
+                                                (inst.current === inst.total
+                                                  ? " is-final"
+                                                  : "")
+                                              }
+                                            >
+                                              {inst.total === 1
+                                                ? "Só este mês"
+                                                : inst.current === inst.total
+                                                  ? `Última · ${inst.current}/${inst.total}`
+                                                  : `${inst.current}/${inst.total} · até ${shortMonthLabel(inst.endMonth)}`}
+                                            </span>
+                                          )}
+                                          {share !== null && (
+                                            <span className="item-share">
+                                              {share}%
+                                            </span>
+                                          )}
+                                        </div>
+                                      </div>
+                                      <div className="fixed-item-right">
+                                        <strong
+                                          className={
+                                            "fixed-item-amount" +
+                                            (kind === "income" ? " income" : "")
+                                          }
+                                        >
+                                          {money(item.amount)}
+                                        </strong>
+                                        <div className="row-actions">
+                                          <button
+                                            aria-label={
+                                              "Editar " + item.description
                                             }
+                                            onClick={() => openFixedModal(item)}
                                           >
-                                            {inst.total === 1
-                                              ? "Só este mês"
-                                              : inst.current === inst.total
-                                                ? `Última · ${inst.current}/${inst.total}`
-                                                : `${inst.current}/${inst.total} · até ${shortMonthLabel(inst.endMonth)}`}
-                                          </span>
-                                        )}
-                                        {share !== null && (
-                                          <span className="item-share">
-                                            {share}%
-                                          </span>
-                                        )}
+                                            Editar
+                                          </button>
+                                          <button
+                                            aria-label={
+                                              "Excluir " + item.description
+                                            }
+                                            onClick={() => {
+                                              setError("");
+                                              setDeleting(item);
+                                            }}
+                                          >
+                                            Excluir
+                                          </button>
+                                        </div>
                                       </div>
-                                    </div>
-                                    <div className="fixed-item-right">
-                                      <strong
-                                        className={
-                                          "fixed-item-amount" +
-                                          (kind === "income" ? " income" : "")
-                                        }
-                                      >
-                                        {money(item.amount)}
-                                      </strong>
-                                      <div className="row-actions">
-                                        <button
-                                          aria-label={
-                                            "Editar " + item.description
-                                          }
-                                          onClick={() => openFixedModal(item)}
-                                        >
-                                          Editar
-                                        </button>
-                                        <button
-                                          aria-label={
-                                            "Excluir " + item.description
-                                          }
-                                          onClick={() => {
-                                            setError("");
-                                            setDeleting(item);
-                                          }}
-                                        >
-                                          Excluir
-                                        </button>
-                                      </div>
-                                    </div>
-                                  </li>
-                                );
-                              })}
-                            </ul>
-                          ) : (
-                            <div className="fixed-empty">
-                              <p>
-                                {kind === "income"
-                                  ? "Adicione seu salário, vale-alimentação ou rendimentos."
-                                  : "Adicione aluguel, internet, contas ou assinaturas."}
-                              </p>
-                            </div>
-                          )}
+                                    </li>
+                                  );
+                                })}
+                              </ul>
+                            ) : (
+                              <div className="fixed-empty">
+                                <p>
+                                  {kind === "income"
+                                    ? "Adicione seu salário, vale-alimentação ou rendimentos."
+                                    : "Adicione aluguel, internet, contas ou assinaturas."}
+                                </p>
+                              </div>
+                            ))}
                         </section>
                       );
                     })}
@@ -1244,6 +1242,8 @@ export default function FinanceApp() {
                   accounts={data.openFinance!.accounts}
                   lastSyncedAt={data.openFinance?.lastSyncedAt}
                   summary={summary}
+                  month={month}
+                  today={today}
                   monthLabel={monthLabel(month)}
                 />
               ) : (
@@ -1311,191 +1311,12 @@ export default function FinanceApp() {
               )}
             </section>
             <section id="insights" className="charts-grid">
-              <article className="chart-panel">
-                <div className="section-heading">
-                  <div>
-                    <h2>
-                      {section === "overview"
-                        ? "Evolução mensal"
-                        : "Pontuais ao longo dos meses"}
-                    </h2>
-                    <p>
-                      {section === "overview"
-                        ? "Entradas e despesas mensais · últimos 6 meses"
-                        : "Entradas e despesas · últimos 6 meses"}
-                    </p>
-                  </div>
-                  <Icon name="chart" />
-                </div>
-                <div className="chart-at-glance">
-                  <span>
-                    No mês:{" "}
-                    <strong className="income">
-                      {money(
-                        stats.at(-1)!.income + stats.at(-1)!.plannedIncome,
-                      )}
-                    </strong>{" "}
-                    entram
-                  </span>
-                  <span>
-                    <strong>
-                      {money(
-                        stats.at(-1)!.expense + stats.at(-1)!.plannedExpense,
-                      )}
-                    </strong>{" "}
-                    saem
-                  </span>
-                  <span className="chart-net">
-                    Diferença:{" "}
-                    <strong>
-                      {money(
-                        stats.at(-1)!.income +
-                          stats.at(-1)!.plannedIncome -
-                          stats.at(-1)!.expense -
-                          stats.at(-1)!.plannedExpense,
-                      )}
-                    </strong>
-                  </span>
-                </div>
-                <div className="legend">
-                  <span>
-                    <i className="income-bg" />
-                    {section === "overview" ? "Entradas" : "Rendas"}
-                  </span>
-                  <span>
-                    <i className="purple-bg" />
-                    {section === "overview" ? "Despesas" : "Gastos"}
-                  </span>
-                  {section !== "overview" && (
-                    <span className="muted">Trechos claros: previstos</span>
-                  )}
-                </div>
-                <div
-                  className="bar-chart"
-                  role="img"
-                  aria-label="Gráfico de entradas e despesas. Valores detalhados na tabela abaixo."
-                >
-                  {stats.map((s) => (
-                    <div
-                      className={
-                        "bar-group" + (s.month === month ? " current" : "")
-                      }
-                      key={s.month}
-                    >
-                      <div className="bar-pair">
-                        {(["income", "expense"] as const).map((t) => {
-                          const actual = t === "income" ? s.income : s.expense,
-                            planned =
-                              t === "income"
-                                ? s.plannedIncome
-                                : s.plannedExpense;
-                          return (
-                            <div
-                              key={t}
-                              className={"bar " + t}
-                              style={{
-                                height:
-                                  Math.max(
-                                    0,
-                                    ((actual + planned) / max) * 100,
-                                  ) + "%",
-                              }}
-                              title={
-                                section === "overview"
-                                  ? (t === "income"
-                                      ? "Entradas: "
-                                      : "Despesas: ") + money(actual + planned)
-                                  : money(actual) +
-                                    " realizados; " +
-                                    money(planned) +
-                                    " previstos"
-                              }
-                            >
-                              <div
-                                className="bar-planned"
-                                style={{
-                                  height:
-                                    section === "overview"
-                                      ? "0%"
-                                      : (planned / (actual + planned || 1)) *
-                                          100 +
-                                        "%",
-                                }}
-                              />
-                            </div>
-                          );
-                        })}
-                      </div>
-                      <span>
-                        {new Date(s.month + "-02")
-                          .toLocaleDateString("pt-BR", { month: "short" })
-                          .replace(".", "")}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-                <details className="chart-details">
-                  <summary>Ver valores do gráfico</summary>
-                  <div className="table-scroll">
-                    <table>
-                      <thead>
-                        {section === "overview" ? (
-                          <tr>
-                            <th>Mês</th>
-                            <th>Entradas</th>
-                            <th>Despesas</th>
-                            <th>Sobra</th>
-                          </tr>
-                        ) : (
-                          <tr>
-                            <th>Mês</th>
-                            <th>Rendas realizadas</th>
-                            <th>Rendas previstas</th>
-                            <th>Gastos realizados</th>
-                            <th>Gastos previstos</th>
-                          </tr>
-                        )}
-                      </thead>
-                      <tbody>
-                        {stats.map((s) => {
-                          if (section === "overview") {
-                            const totalIn = s.income + s.plannedIncome;
-                            const totalOut = s.expense + s.plannedExpense;
-                            const net = totalIn - totalOut;
-                            return (
-                              <tr key={s.month}>
-                                <td>{monthLabel(s.month)}</td>
-                                <td>{money(totalIn)}</td>
-                                <td>{money(totalOut)}</td>
-                                <td
-                                  className={
-                                    net < 0
-                                      ? "expense"
-                                      : net > 0
-                                        ? "income"
-                                        : ""
-                                  }
-                                >
-                                  {money(net)}
-                                </td>
-                              </tr>
-                            );
-                          }
-                          return (
-                            <tr key={s.month}>
-                              <td>{monthLabel(s.month)}</td>
-                              <td>{money(s.income)}</td>
-                              <td>{money(s.plannedIncome)}</td>
-                              <td>{money(s.expense)}</td>
-                              <td>{money(s.plannedExpense)}</td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
-                </details>
-              </article>
+              <MonthlyEvolutionChart
+                key={`${section}-${month}`}
+                stats={stats}
+                activeMonth={month}
+                mode={section === "overview" ? "overview" : "transactions"}
+              />
               <EntriesPie
                 key={section}
                 items={section === "overview" ? fixed : punctual}
@@ -2013,10 +1834,15 @@ export default function FinanceApp() {
         </Modal>
       )}
       {panel === "open-finance" && (
-        <Modal title="Open Finance · Meu Pluggy" onClose={close}>
+        <Modal
+          title="Open Finance · Meu Pluggy"
+          className="dialog-wide"
+          onClose={close}
+        >
           <OpenFinancePanel
             data={data}
             today={today}
+            month={month}
             busy={busy}
             status={ofStatus}
             statusError={ofStatusError}
@@ -2099,74 +1925,6 @@ export default function FinanceApp() {
           </form>
         </Modal>
       )}
-      {panel === "backup" && (
-        <Modal title="Seu dinheiro. Seus dados." onClose={close}>
-          <div className="backup-section">
-            <h3>Leve uma cópia com você</h3>
-            <p>
-              O arquivo JSON inclui saldo inicial, lançamentos e todas as
-              recorrências.
-            </p>
-            <button className="primary" onClick={exportFile}>
-              <Icon name="backup" />
-              Exportar backup JSON
-            </button>
-          </div>
-          <div className="backup-section">
-            <h3>Restaurar um backup</h3>
-            <p>
-              Selecione um arquivo JSON de até 5 MB.{" "}
-              {storageMode === "cloud"
-                ? "Ao confirmar, os dados do banco na nuvem (Neon) serão substituídos integralmente."
-                : "Você poderá conferir antes de substituir os dados."}
-            </p>
-            <input
-              aria-label="Selecionar backup JSON"
-              type="file"
-              accept=".json,application/json"
-              disabled={busy}
-              onChange={(e) => {
-                void importFile(e.target.files?.[0]);
-                e.target.value = "";
-              }}
-            />
-          </div>
-          {pending && (
-            <div className="import-confirm">
-              <h3>Substituir todos os dados?</h3>
-              <p>
-                O backup contém {pending.entries.length} lançamentos ou séries e
-                saldo inicial de {money(pending.initialBalance)}. Seus dados
-                atuais serão substituídos integralmente.
-              </p>
-              <div className="dialog-actions">
-                <button disabled={busy} onClick={() => setPending(null)}>
-                  Cancelar importação
-                </button>
-                <button
-                  disabled={busy}
-                  className="danger"
-                  onClick={async () => {
-                    if (
-                      await persist(pending, "Backup importado com sucesso.")
-                    ) {
-                      setPending(null);
-                      setPanel(null);
-                    }
-                  }}
-                >
-                  Confirmar substituição
-                </button>
-              </div>
-            </div>
-          )}
-          {error && (
-            <p role="alert" className="error">
-              {error}
-            </p>
-          )}
-        </Modal>
-      )}
       {deleting && (
         <Modal
           title="Excluir lançamento?"
@@ -2181,7 +1939,7 @@ export default function FinanceApp() {
           <p>
             {deleting.key.includes("@")
               ? "A exclusão desta parcela mantém as demais. Você também pode excluir toda a série, incluindo seu histórico."
-              : "Essa ação não pode ser desfeita. Exporte um backup para guardar uma cópia."}
+              : "Essa ação não pode ser desfeita."}
           </p>
           {error && (
             <p role="alert" className="error">

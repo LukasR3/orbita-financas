@@ -131,6 +131,28 @@ export function formatMaskedNumber(num?: string): string {
   return clean;
 }
 
+const UPPER_ACRONYMS = new Set(["XP", "C6", "BTG", "PJ", "MEI", "VIP", "BRB"]);
+const LOWER_WORDS = new Set(["de", "da", "do", "dos", "das", "e"]);
+
+export function formatCardDisplayName(name: string): string {
+  const clean = name.trim().replace(/\s+/g, " ");
+  if (!clean) return "Cartão";
+  const isAllUpper = clean === clean.toLocaleUpperCase("pt-BR");
+  const isAllLower = clean === clean.toLocaleLowerCase("pt-BR");
+  if (!isAllUpper && !isAllLower) return clean;
+
+  return clean
+    .split(" ")
+    .map((word, index) => {
+      const upper = word.toLocaleUpperCase("pt-BR");
+      if (UPPER_ACRONYMS.has(upper)) return upper;
+      const lower = word.toLocaleLowerCase("pt-BR");
+      if (index > 0 && LOWER_WORDS.has(lower)) return lower;
+      return lower.charAt(0).toLocaleUpperCase("pt-BR") + lower.slice(1);
+    })
+    .join(" ");
+}
+
 export type InstitutionBankGroup = {
   institution: string;
   totalBalance: number;
@@ -197,6 +219,215 @@ export function summarizeCreditCards(accounts: OpenFinanceAccount[]): {
     ? Math.round((totalBalance / totalLimit) * 100)
     : null;
   return { totalBalance, totalLimit, hasLimit, utilizationPct, cards };
+}
+
+export type CardBillStatus =
+  | "paid"
+  | "zero"
+  | "overdue"
+  | "due_soon"
+  | "upcoming"
+  | "open";
+
+export type CardBillSummary = {
+  card: OpenFinanceAccount;
+  dueDate?: string;
+  closingDate?: string;
+  hasMonthBill: boolean;
+  billAmount: number;
+  committedBalance: number;
+  futureInstallmentsBalance: number;
+  paidAmount: number;
+  remainingToPay: number;
+  minimumPayment?: number;
+  availableLimit?: number;
+  utilizationPct: number | null;
+  dueInDays: number | null;
+  status: CardBillStatus;
+  badgeLabel: string;
+  billsCount: number;
+};
+
+export function daysBetweenISO(fromISO: string, toISO: string): number {
+  const fromMs = Date.parse(fromISO + "T12:00:00Z");
+  const toMs = Date.parse(toISO + "T12:00:00Z");
+  return Math.round((toMs - fromMs) / 86_400_000);
+}
+
+export function formatDueBadge(
+  dueDate: string | undefined,
+  dueInDays: number | null,
+  status: CardBillStatus,
+): string {
+  const ddmm = dueDate ? `${dueDate.slice(8, 10)}/${dueDate.slice(5, 7)}` : "";
+  switch (status) {
+    case "paid":
+      return ddmm ? `Fatura paga · ${ddmm}` : "Fatura paga";
+    case "zero":
+      return ddmm ? `Fatura zerada · ${ddmm}` : "Fatura zerada";
+    case "overdue":
+      return ddmm ? `Vencida · ${ddmm}` : "Fatura vencida";
+    case "due_soon": {
+      const prefix =
+        dueInDays === 0
+          ? "Vence hoje"
+          : dueInDays === 1
+            ? "Vence amanhã"
+            : `Vence em ${dueInDays}d`;
+      return ddmm ? `${prefix} · ${ddmm}` : prefix;
+    }
+    case "upcoming":
+      return dueInDays !== null && dueInDays <= 30
+        ? `Vence em ${dueInDays}d · ${ddmm}`
+        : ddmm
+          ? `Vence ${ddmm}`
+          : "Em aberto";
+    default:
+      return ddmm ? `Vence ${ddmm}` : "Fatura em aberto";
+  }
+}
+
+export function summarizeCardBillForMonth(
+  card: OpenFinanceAccount,
+  month: string,
+  today: string,
+): CardBillSummary {
+  const bills = card.bills ?? [];
+  const monthBill = bills.find((b) => b.dueDate.startsWith(month));
+  const dueMatchBill = card.balanceDueDate
+    ? bills.find((b) => b.dueDate === card.balanceDueDate)
+    : undefined;
+  const upcomingBill = [...bills]
+    .filter((b) => b.dueDate >= today)
+    .sort((a, b) => a.dueDate.localeCompare(b.dueDate))[0];
+  const chosenBill = monthBill ?? dueMatchBill ?? upcomingBill;
+  const hasMonthBill = Boolean(chosenBill);
+
+  const dueDate = chosenBill?.dueDate ?? card.balanceDueDate;
+  const closingDate = chosenBill?.closingDate ?? card.balanceCloseDate;
+  const billAmount = chosenBill?.totalAmount ?? card.balance;
+  const committedBalance = card.balance;
+  const futureInstallmentsBalance = hasMonthBill
+    ? Math.max(0, card.balance - billAmount)
+    : 0;
+  const paidAmount = chosenBill?.paidAmount ?? 0;
+  const remainingToPay = Math.max(0, billAmount - paidAmount);
+  const minimumPayment = chosenBill?.minimumPaymentAmount ?? card.minimumPayment;
+  const dueInDays = dueDate ? daysBetweenISO(today, dueDate) : null;
+
+  let status: CardBillStatus = "open";
+  if (hasMonthBill && billAmount === 0) {
+    status = "zero";
+  } else if (billAmount > 0 && paidAmount >= billAmount) {
+    status = "paid";
+  } else if (dueInDays !== null && dueInDays < 0 && remainingToPay > 0) {
+    status = "overdue";
+  } else if (
+    dueInDays !== null &&
+    dueInDays >= 0 &&
+    dueInDays <= 5 &&
+    remainingToPay > 0
+  ) {
+    status = "due_soon";
+  } else if (dueInDays !== null && dueInDays > 5) {
+    status = "upcoming";
+  }
+
+  const availableLimit =
+    card.availableCreditLimit ??
+    (card.creditLimit !== undefined
+      ? Math.max(0, card.creditLimit - card.balance)
+      : undefined);
+  const utilizationPct =
+    card.creditLimit !== undefined && card.creditLimit > 0
+      ? Math.round((card.balance / card.creditLimit) * 100)
+      : null;
+
+  return {
+    card,
+    dueDate,
+    closingDate,
+    hasMonthBill,
+    billAmount,
+    committedBalance,
+    futureInstallmentsBalance,
+    paidAmount,
+    remainingToPay,
+    minimumPayment,
+    availableLimit,
+    utilizationPct,
+    dueInDays,
+    status,
+    badgeLabel: formatDueBadge(dueDate, dueInDays, status),
+    billsCount: bills.length,
+  };
+}
+
+function billSortRank(status: CardBillStatus): number {
+  if (status === "paid") return 2;
+  if (status === "zero") return 1;
+  return 0;
+}
+
+export function summarizeOpenFinanceOverview(
+  accounts: OpenFinanceAccount[],
+  month: string,
+  today: string,
+): {
+  bankSummary: ReturnType<typeof groupBankAccounts>;
+  cardSummary: ReturnType<typeof summarizeCreditCards>;
+  cardBills: CardBillSummary[];
+  monthBillsTotal: number;
+  monthBillsRemaining: number;
+  totalCommittedLimit: number;
+  hasAnyRealBill: boolean;
+  totalAvailableLimit: number;
+  netAfterCards: number;
+  nextDue: CardBillSummary | null;
+} {
+  const bankSummary = groupBankAccounts(accounts);
+  const cardSummary = summarizeCreditCards(accounts);
+  const cardBills = cardSummary.cards
+    .map((card) => summarizeCardBillForMonth(card, month, today))
+    .sort((a, b) => {
+      const rankDiff = billSortRank(a.status) - billSortRank(b.status);
+      if (rankDiff !== 0) return rankDiff;
+      if (a.dueDate && b.dueDate) return a.dueDate.localeCompare(b.dueDate);
+      if (a.dueDate) return -1;
+      if (b.dueDate) return 1;
+      return b.billAmount - a.billAmount;
+    });
+
+  const monthBillsTotal = cardBills.reduce((sum, b) => sum + b.billAmount, 0);
+  const monthBillsRemaining = cardBills.reduce(
+    (sum, b) => sum + b.remainingToPay,
+    0,
+  );
+  const totalCommittedLimit = cardSummary.totalBalance;
+  const hasAnyRealBill = cardBills.some((b) => b.hasMonthBill);
+  const totalAvailableLimit = cardBills.reduce(
+    (sum, b) => sum + (b.availableLimit ?? 0),
+    0,
+  );
+  const netAfterCards = bankSummary.totalBalance - monthBillsRemaining;
+  const nextDue =
+    cardBills.find(
+      (b) =>
+        b.status !== "paid" && b.status !== "zero" && b.dueDate !== undefined,
+    ) ?? null;
+
+  return {
+    bankSummary,
+    cardSummary,
+    cardBills,
+    monthBillsTotal,
+    monthBillsRemaining,
+    totalCommittedLimit,
+    hasAnyRealBill,
+    totalAvailableLimit,
+    netAfterCards,
+    nextDue,
+  };
 }
 
 const INSTITUTION_THEMES: Record<

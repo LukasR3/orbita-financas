@@ -1,4 +1,9 @@
-import { todayISO, validDate, type OpenFinanceAccount } from "./finance";
+import {
+  todayISO,
+  validDate,
+  type OpenFinanceAccount,
+  type OpenFinanceBill,
+} from "./finance";
 import {
   detectKnownInstitution,
   inferInstitutionName,
@@ -39,8 +44,20 @@ type RawPluggyAccount = {
   creditData?: {
     creditLimit?: number;
     availableCreditLimit?: number;
+    balanceDueDate?: string | null;
+    balanceCloseDate?: string | null;
+    minimumPayment?: number | null;
     brand?: string;
   };
+};
+
+type RawPluggyBill = {
+  id?: string;
+  dueDate?: string | null;
+  billClosingDate?: string | null;
+  totalAmount?: number | null;
+  minimumPaymentAmount?: number | null;
+  payments?: Array<{ amount?: number | null }> | null;
 };
 
 type RawPluggyTransaction = {
@@ -147,6 +164,57 @@ async function pluggyGet<T>(path: string, apiKey: string): Promise<T> {
   return (await res.json()) as T;
 }
 
+async function fetchPluggyBills(
+  apiKey: string,
+  accountId: string,
+): Promise<OpenFinanceBill[]> {
+  try {
+    const res = await pluggyGet<{ results?: RawPluggyBill[] }>(
+      `/bills?accountId=${encodeURIComponent(accountId)}`,
+      apiKey,
+    );
+    const parsed: OpenFinanceBill[] = [];
+    for (const raw of res.results ?? []) {
+      const dueDate = String(raw.dueDate ?? "").slice(0, 10);
+      const closingDate = String(raw.billClosingDate ?? "").slice(0, 10);
+      if (
+        !validDate(dueDate) ||
+        typeof raw.totalAmount !== "number" ||
+        !Number.isFinite(raw.totalAmount)
+      ) {
+        continue;
+      }
+      const totalAmount = Math.round(raw.totalAmount * 100);
+      const minimumPaymentAmount =
+        typeof raw.minimumPaymentAmount === "number" &&
+        Number.isFinite(raw.minimumPaymentAmount) &&
+        raw.minimumPaymentAmount >= 0
+          ? Math.round(raw.minimumPaymentAmount * 100)
+          : undefined;
+      const paymentSum = (raw.payments ?? []).reduce((sum, p) => {
+        if (typeof p.amount === "number" && Number.isFinite(p.amount) && p.amount > 0) {
+          return sum + Math.round(p.amount * 100);
+        }
+        return sum;
+      }, 0);
+      parsed.push({
+        id: String(raw.id || `${accountId}-${dueDate}`).slice(0, 160),
+        dueDate,
+        ...(validDate(closingDate) ? { closingDate } : {}),
+        totalAmount,
+        ...(minimumPaymentAmount !== undefined ? { minimumPaymentAmount } : {}),
+        ...(paymentSum > 0 ? { paidAmount: paymentSum } : {}),
+      });
+    }
+    return parsed
+      .sort((a, b) => b.dueDate.localeCompare(a.dueDate))
+      .slice(0, 12);
+  } catch {
+    // Conectores que nao expoem /bills seguem usando balanceDueDate de creditData
+    return [];
+  }
+}
+
 async function fetchPluggyTransactions(
   apiKey: string,
   accountId: string,
@@ -237,6 +305,7 @@ export async function syncPluggyFromServer({
         inferInstitutionName(connectorName, acc.name, acc.marketingName);
       const subtype = acc.subtype?.trim().slice(0, 80);
       const number = acc.number?.trim().slice(0, 80);
+      const brand = acc.creditData?.brand?.trim().slice(0, 60);
       const creditLimit =
         typeof acc.creditData?.creditLimit === "number" &&
         Number.isFinite(acc.creditData.creditLimit) &&
@@ -248,6 +317,21 @@ export async function syncPluggyFromServer({
         Number.isFinite(acc.creditData.availableCreditLimit)
           ? Math.round(acc.creditData.availableCreditLimit * 100)
           : undefined;
+      const rawDue = String(acc.creditData?.balanceDueDate ?? "").slice(0, 10);
+      const balanceDueDate = validDate(rawDue) ? rawDue : undefined;
+      const rawClose = String(acc.creditData?.balanceCloseDate ?? "").slice(
+        0,
+        10,
+      );
+      const balanceCloseDate = validDate(rawClose) ? rawClose : undefined;
+      const minimumPayment =
+        typeof acc.creditData?.minimumPayment === "number" &&
+        Number.isFinite(acc.creditData.minimumPayment) &&
+        acc.creditData.minimumPayment >= 0
+          ? Math.round(acc.creditData.minimumPayment * 100)
+          : undefined;
+      const bills =
+        format === "card" ? await fetchPluggyBills(apiKey, acc.id) : [];
 
       accounts.push({
         id: acc.id,
@@ -258,8 +342,13 @@ export async function syncPluggyFromServer({
         balance: Math.round((acc.balance ?? 0) * 100),
         ...(subtype ? { subtype } : {}),
         ...(number ? { number } : {}),
+        ...(brand ? { brand } : {}),
         ...(creditLimit !== undefined ? { creditLimit } : {}),
         ...(availableCreditLimit !== undefined ? { availableCreditLimit } : {}),
+        ...(balanceDueDate ? { balanceDueDate } : {}),
+        ...(balanceCloseDate ? { balanceCloseDate } : {}),
+        ...(minimumPayment !== undefined ? { minimumPayment } : {}),
+        ...(bills.length > 0 ? { bills } : {}),
         ...(item.lastUpdatedAt ? { lastUpdatedAt: item.lastUpdatedAt } : {}),
       });
 

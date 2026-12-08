@@ -1,12 +1,12 @@
 "use client";
-import { useState } from "react";
-import { money, type OpenFinanceAccount } from "@/lib/finance";
+import { useState, type CSSProperties } from "react";
+import { money, todayISO, type OpenFinanceAccount } from "@/lib/finance";
 import {
   formatAccountSubtype,
+  formatCardDisplayName,
   formatMaskedNumber,
-  groupBankAccounts,
   institutionTheme,
-  summarizeCreditCards,
+  summarizeOpenFinanceOverview,
 } from "@/lib/open-finance";
 
 type CashflowSummary = {
@@ -15,6 +15,14 @@ type CashflowSummary = {
   plannedIncome: number;
   plannedExpense: number;
 };
+
+function formatDateShort(dateISO: string): string {
+  return `${dateISO.slice(8, 10)}/${dateISO.slice(5, 7)}/${dateISO.slice(0, 4)}`;
+}
+
+function formatDayMonth(dateISO: string): string {
+  return `${dateISO.slice(8, 10)}/${dateISO.slice(5, 7)}`;
+}
 
 function BankIcon() {
   return (
@@ -76,17 +84,36 @@ export function AccountsOverview({
   accounts,
   lastSyncedAt,
   summary,
+  month,
+  today,
   monthLabel,
 }: {
   accounts: OpenFinanceAccount[];
   lastSyncedAt?: string;
   summary: CashflowSummary;
+  month?: string;
+  today?: string;
   monthLabel: string;
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
-  const bankSummary = groupBankAccounts(accounts);
-  const cardSummary = summarizeCreditCards(accounts);
+  const resolvedToday = today || todayISO();
+  const resolvedMonth = month || resolvedToday.slice(0, 7);
+  const {
+    bankSummary,
+    cardSummary,
+    cardBills,
+    monthBillsTotal,
+    totalCommittedLimit,
+    hasAnyRealBill,
+    totalAvailableLimit,
+    nextDue,
+  } = summarizeOpenFinanceOverview(accounts, resolvedMonth, resolvedToday);
   const net = summary.income - summary.expense;
+  const totalBankAccounts = bankSummary.groups.reduce(
+    (sum, g) => sum + g.accounts.length,
+    0,
+  );
+  const topBank = bankSummary.groups[0];
 
   const limitLevel =
     cardSummary.utilizationPct === null
@@ -107,7 +134,8 @@ export function AccountsOverview({
               <h2>Contas bancárias</h2>
             </div>
             {lastSyncedAt && (
-              <span className="of-sync-time">
+              <span className="of-head-pill">
+                Atualizado{" "}
                 {new Date(lastSyncedAt).toLocaleTimeString("pt-BR", {
                   hour: "2-digit",
                   minute: "2-digit",
@@ -118,6 +146,45 @@ export function AccountsOverview({
           <strong className="balance-number">
             {money(bankSummary.totalBalance)}
           </strong>
+          {bankSummary.groups.length > 0 && (
+            <div className="of-limit-block">
+              <div className="of-limit-meta">
+                <span>
+                  {bankSummary.groups.length}{" "}
+                  {bankSummary.groups.length === 1 ? "banco" : "bancos"} ·{" "}
+                  {totalBankAccounts}{" "}
+                  {totalBankAccounts === 1 ? "conta" : "contas"}
+                </span>
+                {topBank && (
+                  <span>
+                    {topBank.institution}:{" "}
+                    {topBank.sharePct.toLocaleString("pt-BR", {
+                      minimumFractionDigits: Number.isInteger(topBank.sharePct)
+                        ? 0
+                        : 1,
+                      maximumFractionDigits: 1,
+                    })}
+                    %
+                  </span>
+                )}
+              </div>
+              <div
+                className="of-limit-track is-segmented"
+                aria-hidden="true"
+              >
+                {bankSummary.groups.map((group) => (
+                  <div
+                    key={group.institution}
+                    className="of-share-segment"
+                    style={{
+                      width: `${Math.max(3, group.sharePct)}%`,
+                      background: institutionTheme(group.institution).fg,
+                    }}
+                  />
+                ))}
+              </div>
+            </div>
+          )}
           {bankSummary.groups.length > 0 ? (
             <div className="of-inst-list">
               {bankSummary.groups.map((group) => {
@@ -197,17 +264,41 @@ export function AccountsOverview({
           <div className="of-card-head">
             <div className="of-card-title">
               <CardIcon />
-              <h2>Cartões de crédito</h2>
+              <h2>Cartões · Fatura do mês</h2>
             </div>
+            {nextDue ? (
+              <span className={`of-due-pill is-${nextDue.status}`}>
+                {nextDue.badgeLabel}
+              </span>
+            ) : (
+              cardBills.length > 0 && (
+                <span className="of-head-pill">
+                  {cardBills.length}{" "}
+                  {cardBills.length === 1 ? "cartão" : "cartões"}
+                </span>
+              )
+            )}
           </div>
-          <strong className="of-card-hero expense">
-            {money(cardSummary.totalBalance)}
+          <strong
+            className={
+              "of-card-hero" + (monthBillsTotal > 0 ? " expense" : "")
+            }
+          >
+            {money(monthBillsTotal)}
           </strong>
           {cardSummary.hasLimit && cardSummary.utilizationPct !== null && (
             <div className="of-limit-block">
               <div className="of-limit-meta">
-                <span>{cardSummary.utilizationPct}% utilizado</span>
-                <span>Limite: {money(cardSummary.totalLimit)}</span>
+                <span>
+                  {hasAnyRealBill && totalCommittedLimit > monthBillsTotal
+                    ? `${cardSummary.utilizationPct}% comprometido (${money(totalCommittedLimit)})`
+                    : `${cardSummary.utilizationPct}% utilizado`}
+                </span>
+                <span>
+                  {hasAnyRealBill && totalCommittedLimit > monthBillsTotal
+                    ? `Disp.: ${money(totalAvailableLimit)} / ${money(cardSummary.totalLimit)}`
+                    : `Disp.: ${money(totalAvailableLimit)} · Limite: ${money(cardSummary.totalLimit)}`}
+                </span>
               </div>
               <div className="of-limit-track" aria-hidden="true">
                 <div
@@ -219,11 +310,16 @@ export function AccountsOverview({
               </div>
             </div>
           )}
-          {cardSummary.cards.length > 0 ? (
+          {cardBills.length > 0 ? (
             <ul className="of-cards-list">
-              {cardSummary.cards.map((card) => {
+              {cardBills.map((item) => {
+                const { card } = item;
                 const theme = institutionTheme(card.institution);
                 const masked = formatMaskedNumber(card.number);
+                const isMutedAmount =
+                  item.status === "zero" ||
+                  item.status === "paid" ||
+                  item.billAmount === 0;
                 return (
                   <li key={card.id} className="of-credit-row">
                     <span
@@ -234,14 +330,32 @@ export function AccountsOverview({
                       {theme.short}
                     </span>
                     <div className="of-inst-meta">
-                      <strong>{card.name}</strong>
+                      <div className="of-credit-title-row">
+                        <strong>{formatCardDisplayName(card.name)}</strong>
+                        {item.status !== "open" && (
+                          <span className={`of-due-pill is-${item.status}`}>
+                            {item.badgeLabel}
+                          </span>
+                        )}
+                      </div>
                       <span>
                         {card.institution}
                         {masked ? ` · ${masked}` : ""}
+                        {item.hasMonthBill &&
+                        item.committedBalance > item.billAmount
+                          ? ` · Total c/ parcelas: ${money(item.committedBalance)}`
+                          : item.availableLimit !== undefined
+                            ? ` · Disp.: ${money(item.availableLimit)}`
+                            : ""}
                       </span>
                     </div>
-                    <strong className="of-inst-amount expense">
-                      {money(card.balance)}
+                    <strong
+                      className={
+                        "of-inst-amount" +
+                        (isMutedAmount ? " is-muted" : " expense")
+                      }
+                    >
+                      {money(item.billAmount)}
                     </strong>
                   </li>
                 );
@@ -254,6 +368,222 @@ export function AccountsOverview({
           )}
         </article>
       </div>
+
+      {cardBills.length > 0 && (
+        <section
+          className="of-bank-bills-section"
+          aria-label="Faturas por banco"
+        >
+          <div className="of-section-head">
+            <h3>Faturas por banco</h3>
+            <span>
+              {cardBills.length}{" "}
+              {cardBills.length === 1 ? "cartão" : "cartões"} · Total no mês:{" "}
+              {money(monthBillsTotal)}
+            </span>
+          </div>
+          <div
+            className={
+              "of-bank-bills-grid" +
+              (cardBills.length === 1 ? " is-single" : "")
+            }
+          >
+            {cardBills.map((item) => {
+              const { card } = item;
+              const theme = institutionTheme(card.institution);
+              const masked = formatMaskedNumber(card.number);
+              const pastBills = (card.bills ?? []).slice(0, 6);
+              const isMutedAmount =
+                item.status === "zero" ||
+                item.status === "paid" ||
+                item.billAmount === 0;
+              const cardLimitLevel =
+                item.utilizationPct === null
+                  ? "low"
+                  : item.utilizationPct >= 85
+                    ? "high"
+                    : item.utilizationPct >= 50
+                      ? "mid"
+                      : "low";
+              const showExtra =
+                item.paidAmount > 0 ||
+                (item.minimumPayment !== undefined &&
+                  item.minimumPayment > 0 &&
+                  item.remainingToPay > 0);
+
+              return (
+                <article
+                  key={card.id}
+                  className="of-bank-bill-card"
+                  style={{ "--bank-accent": theme.fg } as CSSProperties}
+                >
+                  <div className="of-bank-bill-head">
+                    <span
+                      className="of-inst-badge"
+                      style={{ background: theme.bg, color: theme.fg }}
+                      aria-hidden="true"
+                    >
+                      {theme.short}
+                    </span>
+                    <div className="of-inst-meta">
+                      <strong>{card.institution}</strong>
+                      <span>
+                        {formatCardDisplayName(card.name)}
+                        {card.brand ? ` · ${card.brand}` : ""}
+                        {masked ? ` · ${masked}` : ""}
+                      </span>
+                    </div>
+                    <span className={`of-due-pill is-${item.status}`}>
+                      {item.badgeLabel}
+                    </span>
+                  </div>
+
+                  <div className="of-bank-bill-hero-row">
+                    <div>
+                      <small className="of-bank-bill-label">
+                        {item.hasMonthBill
+                          ? "Fatura do mês"
+                          : "Saldo total (c/ parcelas)"}
+                      </small>
+                      <strong
+                        className={
+                          "of-bank-bill-amount" +
+                          (isMutedAmount ? " is-muted" : " expense")
+                        }
+                      >
+                        {money(item.billAmount)}
+                      </strong>
+                    </div>
+                    {(item.dueDate || item.closingDate) && (
+                      <div className="of-bank-bill-dates">
+                        {item.dueDate && (
+                          <span>
+                            Vencimento:{" "}
+                            <strong>{formatDayMonth(item.dueDate)}</strong>
+                          </span>
+                        )}
+                        {item.closingDate && (
+                          <span>
+                            Fechamento:{" "}
+                            <strong>{formatDayMonth(item.closingDate)}</strong>
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="of-bank-bill-metrics">
+                    <div>
+                      <small>Comprometido</small>
+                      <strong>{money(item.committedBalance)}</strong>
+                    </div>
+                    {item.availableLimit !== undefined && (
+                      <div>
+                        <small>Disponível</small>
+                        <strong
+                          className={
+                            item.availableLimit > 0 ? "income" : ""
+                          }
+                        >
+                          {money(item.availableLimit)}
+                        </strong>
+                      </div>
+                    )}
+                    {card.creditLimit !== undefined &&
+                      card.creditLimit > 0 && (
+                        <div>
+                          <small>Limite total</small>
+                          <strong>{money(card.creditLimit)}</strong>
+                        </div>
+                      )}
+                  </div>
+
+                  {showExtra && (
+                    <div className="of-bank-bill-extra">
+                      {item.paidAmount > 0 && (
+                        <span>
+                          {item.remainingToPay === 0
+                            ? "Total pago"
+                            : "Já pago"}
+                          :{" "}
+                          <strong className="income">
+                            {money(item.paidAmount)}
+                          </strong>
+                        </span>
+                      )}
+                      {item.paidAmount > 0 && item.remainingToPay > 0 && (
+                        <span>
+                          Restante:{" "}
+                          <strong>{money(item.remainingToPay)}</strong>
+                        </span>
+                      )}
+                      {item.minimumPayment !== undefined &&
+                        item.minimumPayment > 0 &&
+                        item.remainingToPay > 0 && (
+                          <span>
+                            Mínimo:{" "}
+                            <strong>{money(item.minimumPayment)}</strong>
+                          </span>
+                        )}
+                    </div>
+                  )}
+
+                  {card.creditLimit !== undefined && card.creditLimit > 0 && (
+                    <div className="of-card-mini-limit">
+                      <div className="of-limit-meta">
+                        <span>
+                          {item.utilizationPct ?? 0}% do limite comprometido
+                        </span>
+                        <span>
+                          {item.futureInstallmentsBalance > 0
+                            ? `Parcelas futuras: ${money(item.futureInstallmentsBalance)}`
+                            : `Disp.: ${money(item.availableLimit ?? 0)}`}
+                        </span>
+                      </div>
+                      <div className="of-limit-track" aria-hidden="true">
+                        <div
+                          className={"of-limit-fill is-" + cardLimitLevel}
+                          style={{
+                            width: `${Math.min(100, Math.max(2, item.utilizationPct ?? 0))}%`,
+                          }}
+                        />
+                      </div>
+                    </div>
+                  )}
+
+                  {pastBills.length > 1 ? (
+                    <details className="of-past-bills">
+                      <summary>
+                        Histórico de faturas ({pastBills.length})
+                      </summary>
+                      <ul>
+                        {pastBills.map((b) => {
+                          const isPaid =
+                            b.totalAmount > 0 &&
+                            (b.paidAmount ?? 0) >= b.totalAmount;
+                          return (
+                            <li key={b.id}>
+                              <span>
+                                Venc. {formatDateShort(b.dueDate)}
+                                {isPaid ? " · Paga" : ""}
+                              </span>
+                              <strong>{money(b.totalAmount)}</strong>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </details>
+                  ) : (
+                    <p className="of-past-bills-empty">
+                      Sem histórico anterior retornado pelo banco
+                    </p>
+                  )}
+                </article>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       <div className="of-cashflow-strip" aria-label={`Resumo de ${monthLabel}`}>
         <article>
