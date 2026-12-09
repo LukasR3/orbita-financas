@@ -30,9 +30,11 @@ export type PluggySyncPayload = {
   dateTo: string;
   items: {
     id: string;
+    connectorId?: number;
     connectorName: string;
     status: string;
     lastUpdatedAt?: string;
+    nextAutoSyncAt?: string;
   }[];
   accounts: OpenFinanceAccount[];
   transactions: PluggyNormalizedTransaction[];
@@ -53,6 +55,8 @@ export type PluggyMergeResult = {
   skippedDuplicates: number;
   skippedCsvOverlap: number;
   skippedPending: number;
+  reconciledPending: number;
+  pairedTransfers: number;
   targetMonth?: string;
 };
 
@@ -523,6 +527,227 @@ export function reclassifyOptions(entry: Entry): Classification[] {
     : ["account_expense", "transfer_out", "card_payment"];
 }
 
+const OWN_TRANSFER_RE = /\b(pix|transferencia|ted|doc|transf)\b/;
+
+const PLUGGY_EXPENSE_CATEGORY_RULES: [RegExp, string][] = [
+  [
+    /\b(mercadolivre|mercado livre|shopee|aliexpress|shein|amazon|magalu|magazine luiza|casas bahia|kabum|pichau|brecho|centauro|renner|riachuelo|nichele|kalunga)\b/,
+    "Compras",
+  ],
+  [
+    /\b(ifood|99food|rappi|supermercado|superdia|condor|angeloni|carrefour|assai|atacadao|mercado(?!\s*(?:livre|pago))|padaria|pao|cafeter\w*|gastronomia|restaurante|lanchonete|acai|adega|pizza\w*|hamburg\w*|trigo)\b/,
+    "Alimentação",
+  ],
+  [
+    /\b(uber(?:rides?)?|99app|99pop|cabify|posto|combustivel|gasolina|etanol|estacionamento|parkart|pedagio|sem parar|veloe|onibus|rodoviaria|mecanica)\b/,
+    "Transporte",
+  ],
+  [
+    /\b(claro|vivo|tim|netflix|spotify|youtube|amazon prime|disney|hbo|globoplay|icloud|google one|openai|chatgpt|xbox|playstation)\b/,
+    "Assinaturas",
+  ],
+  [
+    /\b(farmacia|drogaria|droga raia|drogasil|pague menos|panvel|unimed|hapvida|clinica|hospital|laboratorio|odonto|dentista|medico)\b/,
+    "Saúde",
+  ],
+  [
+    /\b(escola|faculdade|universidade|uam|ead|udemy|alura|livraria)\b/,
+    "Educação",
+  ],
+  [
+    /\b(cinema|ingresso|sympla|eventim|teatro|level up|zig)\b/,
+    "Lazer",
+  ],
+  [
+    /\b(copel|sanepar|sabesp|enel|cemig|celesc|energia|saneamento|internet|ipva|detran|darf)\b/,
+    "Contas",
+  ],
+  [/\b(aluguel|condominio|imobiliaria|quintoandar|iptu)\b/, "Moradia"],
+];
+
+export function inferPluggyCategory(
+  description: string,
+  classification: Classification,
+): string {
+  if (
+    [
+      "transfer_in",
+      "transfer_out",
+      "card_payment",
+      "card_payment_credit",
+    ].includes(classification)
+  ) {
+    return "Outros";
+  }
+
+  const desc = normalized(description);
+  if (!desc) return "Outros";
+
+  if (classification === "account_income") {
+    if (/\b(salario|vencimento|proventos|folha|ferias)\b/.test(desc)) {
+      return "Salário";
+    }
+    if (
+      /\b(vale[- ]?alimentacao|alelo|sodexo|pluxee|swile)\b/.test(desc)
+    ) {
+      return "Vale-alimentação";
+    }
+    if (/\b(rendimento|rentab\w*|juros|dividendo|cdb|rdb|tesouro)\b/.test(desc)) {
+      return "Rendimentos";
+    }
+    return "Outros";
+  }
+
+  for (const [pattern, category] of PLUGGY_EXPENSE_CATEGORY_RULES) {
+    if (pattern.test(desc)) return category;
+  }
+  return "Outros";
+}
+
+export function recategorizePluggyEntries(entries: Entry[]): {
+  entries: Entry[];
+  categorizedCount: number;
+} {
+  let categorizedCount = 0;
+  const next = entries.map((e) => {
+    if (e.origin?.source !== "pluggy" || e.category !== "Outros") return e;
+    const inferred = inferPluggyCategory(e.description, entryKind(e));
+    if (inferred === "Outros" || inferred === e.category) return e;
+    categorizedCount += 1;
+    return { ...e, category: inferred };
+  });
+  return { entries: next, categorizedCount };
+}
+
+export function reconcileOwnAccountTransfers(
+  entries: Entry[],
+  ownerName?: string,
+): {
+  entries: Entry[];
+  pairedTransfers: number;
+} {
+  const next = [...entries];
+  const expenses: { idx: number; entry: Entry; accountId: string }[] = [];
+  const incomes: { idx: number; entry: Entry; accountId: string }[] = [];
+  const normOwner = normalized(ownerName ?? "").replace(/\s+/g, " ");
+  const hasOwnerRule =
+    normOwner.length >= 6 && normOwner.split(" ").filter(Boolean).length >= 2;
+  let pairedTransfers = 0;
+
+  if (hasOwnerRule) {
+    for (let i = 0; i < next.length; i += 1) {
+      const e = next[i];
+      if (e.origin?.source !== "pluggy" || e.origin.format !== "account") {
+        continue;
+      }
+      const desc = normalized(e.description).replace(/\s+/g, " ");
+      if (!OWN_TRANSFER_RE.test(desc) || !desc.includes(normOwner)) continue;
+      if (e.classification === "account_expense") {
+        next[i] = { ...e, classification: "transfer_out", category: "Outros" };
+        pairedTransfers += 1;
+      } else if (e.classification === "account_income") {
+        next[i] = { ...e, classification: "transfer_in", category: "Outros" };
+        pairedTransfers += 1;
+      }
+    }
+  }
+
+  for (let i = 0; i < next.length; i += 1) {
+    const e = next[i];
+    if (e.origin?.source !== "pluggy" || e.origin.format !== "account") {
+      continue;
+    }
+    if (!OWN_TRANSFER_RE.test(normalized(e.description))) continue;
+    if (e.classification === "account_expense") {
+      expenses.push({ idx: i, entry: e, accountId: e.origin.accountId });
+    } else if (e.classification === "account_income") {
+      incomes.push({ idx: i, entry: e, accountId: e.origin.accountId });
+    }
+  }
+
+  const pairs: { outIdx: number; inIdx: number; diff: number }[] = [];
+  for (const outItem of expenses) {
+    for (const inItem of incomes) {
+      if (outItem.accountId === inItem.accountId) continue;
+      if (outItem.entry.amount !== inItem.entry.amount) continue;
+      const diff = Math.abs(
+        daysBetweenISO(outItem.entry.date, inItem.entry.date),
+      );
+      if (diff <= 1) {
+        pairs.push({ outIdx: outItem.idx, inIdx: inItem.idx, diff });
+      }
+    }
+  }
+  pairs.sort(
+    (a, b) => a.diff - b.diff || a.outIdx - b.outIdx || a.inIdx - b.inIdx,
+  );
+
+  const matched = new Set<number>();
+  for (const pair of pairs) {
+    if (matched.has(pair.outIdx) || matched.has(pair.inIdx)) continue;
+    matched.add(pair.outIdx);
+    matched.add(pair.inIdx);
+    next[pair.outIdx] = {
+      ...next[pair.outIdx],
+      classification: "transfer_out",
+    };
+    next[pair.inIdx] = {
+      ...next[pair.inIdx],
+      classification: "transfer_in",
+    };
+    pairedTransfers += 1;
+  }
+
+  return { entries: next, pairedTransfers };
+}
+
+export function summarizeOpenCardCycles(
+  cards: OpenFinanceAccount[],
+  entries: Entry[],
+): Record<string, { amount: number; count: number; sinceDate?: string }> {
+  const result: Record<
+    string,
+    { amount: number; count: number; sinceDate?: string }
+  > = {};
+
+  for (const card of cards) {
+    if (card.format !== "card") continue;
+    const sinceDate =
+      [...(card.bills ?? [])]
+        .sort((a, b) => b.dueDate.localeCompare(a.dueDate))
+        .find((b) => Boolean(b.closingDate))?.closingDate ??
+      card.balanceCloseDate;
+
+    let net = 0;
+    let count = 0;
+    for (const e of entries) {
+      if (
+        e.origin?.source !== "pluggy" ||
+        e.origin.format !== "card" ||
+        e.origin.accountId !== card.id
+      ) {
+        continue;
+      }
+      const kind = entryKind(e);
+      if (kind !== "card_purchase" && kind !== "card_refund") continue;
+      const inOpenCycle =
+        e.origin.pending === true ||
+        (sinceDate !== undefined && e.date > sinceDate);
+      if (!inOpenCycle) continue;
+      net += kind === "card_purchase" ? e.amount : -e.amount;
+      count += 1;
+    }
+
+    result[card.id] = {
+      amount: Math.max(0, net),
+      count,
+      ...(sinceDate ? { sinceDate } : {}),
+    };
+  }
+
+  return result;
+}
+
 export function mergePluggySync(
   data: Ledger,
   payload: PluggySyncPayload,
@@ -536,6 +761,7 @@ export function mergePluggySync(
   const csvEntries = data.entries.filter(
     (entry) => entry.origin && entry.origin.source !== "pluggy",
   );
+  const workingEntries = [...data.entries];
   const newEntries: Entry[] = [];
   const months = new Map<string, number>();
 
@@ -545,17 +771,21 @@ export function mergePluggySync(
   let skippedDuplicates = 0;
   let skippedCsvOverlap = 0;
   let skippedPending = 0;
+  let reconciledPending = 0;
 
   for (const tx of payload.transactions) {
     const extId = tx.id.trim();
     const absAmount = Math.abs(Math.round(tx.amountCents));
+    const isPending = tx.status?.toUpperCase() === "PENDING";
+    const isPendingCard = tx.format === "card" && isPending;
+    const isPendingAccountTx = tx.format !== "card" && isPending;
     if (
       !extId ||
       extId.length > 200 ||
       absAmount === 0 ||
       absAmount > 100_000_000_000 ||
       !validDate(tx.date) ||
-      tx.status?.toUpperCase() === "PENDING"
+      isPendingAccountTx
     ) {
       skippedPending += 1;
       continue;
@@ -564,6 +794,38 @@ export function mergePluggySync(
     if (seenIds.has(extId)) {
       skippedDuplicates += 1;
       continue;
+    }
+
+    const formattedDesc = formatPluggyDescription(tx);
+    if (tx.format === "card" && !isPendingCard) {
+      const targetDesc = normalized(formattedDesc);
+      const pendingMatchIdx = workingEntries.findIndex(
+        (entry) =>
+          entry.origin?.source === "pluggy" &&
+          entry.origin.format === "card" &&
+          entry.origin.pending === true &&
+          entry.origin.accountId === tx.accountId &&
+          entry.amount === absAmount &&
+          Math.abs(daysBetweenISO(entry.date, tx.date)) <= 2 &&
+          normalized(entry.description) === targetDesc,
+      );
+      if (pendingMatchIdx !== -1) {
+        const existing = workingEntries[pendingMatchIdx];
+        if (existing.origin?.source === "pluggy") {
+          seenIds.add(extId);
+          workingEntries[pendingMatchIdx] = {
+            ...existing,
+            date: tx.date,
+            origin: {
+              ...existing.origin,
+              externalId: extId,
+              pending: false,
+            },
+          };
+          reconciledPending += 1;
+          continue;
+        }
+      }
     }
 
     const csvOverlap = csvEntries.some((entry) => {
@@ -596,10 +858,10 @@ export function mergePluggySync(
     const id = "pluggy-" + idFactory();
     const entry: Entry = {
       id,
-      description: formatPluggyDescription(tx),
+      description: formattedDesc,
       amount: absAmount,
       date: tx.date,
-      category: "Outros",
+      category: inferPluggyCategory(formattedDesc, classification),
       type: incoming ? "income" : "expense",
       status: "done",
       recurring: false,
@@ -612,6 +874,7 @@ export function mergePluggySync(
         institution: tx.institution,
         accountName: tx.accountName,
         format: tx.format,
+        ...(isPendingCard ? { pending: true } : {}),
       },
     };
     newEntries.push(entry);
@@ -625,11 +888,52 @@ export function mergePluggySync(
     }
   }
 
+  const { entries: reconciledEntries, pairedTransfers } =
+    reconcileOwnAccountTransfers(
+      [...workingEntries, ...newEntries],
+      data.openFinance?.ownerName,
+    );
+  const { entries: categorizedEntries } =
+    recategorizePluggyEntries(reconciledEntries);
+
+  const bankTimestamps = [
+    ...payload.items.map((item) => item.lastUpdatedAt),
+    ...payload.accounts.map((acc) => acc.lastUpdatedAt),
+  ]
+    .filter(
+      (ts): ts is string =>
+        typeof ts === "string" && Number.isFinite(Date.parse(ts)),
+    )
+    .sort((a, b) => Date.parse(b) - Date.parse(a));
+  const nextAutoTimestamps = payload.items
+    .map((item) => item.nextAutoSyncAt)
+    .filter(
+      (ts): ts is string =>
+        typeof ts === "string" && Number.isFinite(Date.parse(ts)),
+    )
+    .sort((a, b) => Date.parse(a) - Date.parse(b));
+  const isMeuPluggy = payload.items.some((item) => {
+    const norm = normalized(item.connectorName);
+    return (
+      item.connectorId === 200 ||
+      norm === "meupluggy" ||
+      norm === "meu pluggy"
+    );
+  });
+
   const next: Ledger = {
     ...data,
-    entries: [...data.entries, ...newEntries],
+    entries: categorizedEntries,
     openFinance: {
       lastSyncedAt: payload.syncedAt,
+      ...(bankTimestamps[0] ? { bankUpdatedAt: bankTimestamps[0] } : {}),
+      ...(nextAutoTimestamps[0]
+        ? { nextAutoSyncAt: nextAutoTimestamps[0] }
+        : {}),
+      ...(payload.items.length > 0 ? { isMeuPluggy } : {}),
+      ...(data.openFinance?.ownerName
+        ? { ownerName: data.openFinance.ownerName }
+        : {}),
       syncFrom: payload.dateFrom,
       seenIds: [...seenIds],
       accounts: payload.accounts,
@@ -648,6 +952,8 @@ export function mergePluggySync(
     skippedDuplicates,
     skippedCsvOverlap,
     skippedPending,
+    reconciledPending,
+    pairedTransfers,
     targetMonth,
   };
 }

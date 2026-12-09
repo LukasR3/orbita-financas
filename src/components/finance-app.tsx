@@ -48,6 +48,7 @@ import { OrbitaLogo } from "./orbita-logo";
 import {
   mergePluggySync,
   reclassifyOptions,
+  reconcileOwnAccountTransfers,
   type PluggyStatusResponse,
   type PluggySyncPayload,
 } from "@/lib/open-finance";
@@ -171,7 +172,8 @@ export default function FinanceApp() {
     [endMonth, setEndMonth] = useState("");
   const [search, setSearch] = useState(""),
     [type, setType] = useState(""),
-    [status, setStatus] = useState("");
+    [status, setStatus] = useState(""),
+    [originFilter, setOriginFilter] = useState("");
   const [sortOrder, setSortOrder] = useState<SortOrder>("date-desc");
   const [deleting, setDeleting] = useState<Occurrence | null>(null),
     [section, setSection] = useState("overview"),
@@ -234,7 +236,10 @@ export default function FinanceApp() {
       const res = await fetch("/api/open-finance/sync", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(dateFrom ? { dateFrom } : {}),
+        body: JSON.stringify({
+          ...(dateFrom ? { dateFrom } : {}),
+          refresh: manual,
+        }),
       });
       const body = (await res.json()) as PluggySyncPayload & { error?: string };
       if (!res.ok) {
@@ -251,10 +256,19 @@ export default function FinanceApp() {
           : merged.addedHiddenPayments > 0
             ? `Open Finance: ${merged.addedHiddenPayments} ${merged.addedHiddenPayments === 1 ? "pagamento de fatura registrado" : "pagamentos de fatura registrados"} no saldo.`
             : "Open Finance atualizado. Nenhum lançamento novo encontrado.";
+      const extraParts: string[] = [];
+      if (manual && merged.skippedCsvOverlap > 0) {
+        extraParts.push(
+          `${merged.skippedCsvOverlap} já importado(s) por CSV`,
+        );
+      }
+      if (merged.pairedTransfers > 0) {
+        extraParts.push(
+          `${merged.pairedTransfers} ${merged.pairedTransfers === 1 ? "transferência própria ajustada" : "transferências próprias ajustadas"}`,
+        );
+      }
       const extra =
-        manual && merged.skippedCsvOverlap > 0
-          ? ` (${merged.skippedCsvOverlap} já importado(s) por CSV)`
-          : "";
+        extraParts.length > 0 ? ` (${extraParts.join(" · ")})` : "";
       const fullSummary = summary + extra;
       const saved = await persist(
         merged.ledger,
@@ -268,6 +282,7 @@ export default function FinanceApp() {
         setSearch("");
         setType("");
         setStatus("");
+        setOriginFilter("");
         setPanel(null);
         window.scrollTo({ top: 0, behavior: "smooth" });
       }
@@ -463,11 +478,61 @@ export default function FinanceApp() {
     setPanel("entry");
     setError("");
   }
+  async function handleSaveOwnerName(rawName: string) {
+    if (!data) return;
+    const trimmed = rawName.trim().slice(0, 120);
+    const { entries: nextEntries, pairedTransfers } =
+      reconcileOwnAccountTransfers(data.entries, trimmed || undefined);
+    const nextOpenFinance = data.openFinance
+      ? {
+          ...data.openFinance,
+          ...(trimmed ? { ownerName: trimmed } : {}),
+        }
+      : undefined;
+    if (nextOpenFinance && !trimmed) {
+      delete nextOpenFinance.ownerName;
+    }
+    const nextLedger: Ledger = {
+      ...data,
+      entries: nextEntries,
+      ...(nextOpenFinance ? { openFinance: nextOpenFinance } : {}),
+    };
+    const msg = trimmed
+      ? `Regra do titular salva${pairedTransfers > 0 ? ` · ${pairedTransfers} transferência(s) própria(s) ajustada(s)` : ""}.`
+      : "Regra do titular removida.";
+    if (await persist(nextLedger, msg)) {
+      setOfSummary(msg);
+    }
+  }
+
+  async function quickToggleTransfer(e: Occurrence) {
+    if (!data) return;
+    const kind = entryKind(e);
+    let nextClass: Classification | null = null;
+    if (kind === "account_expense") nextClass = "transfer_out";
+    else if (kind === "transfer_out") nextClass = "account_expense";
+    else if (kind === "account_income") nextClass = "transfer_in";
+    else if (kind === "transfer_in") nextClass = "account_income";
+    if (!nextClass) return;
+
+    const incoming = nextClass === "transfer_in" || nextClass === "account_income";
+    const next: Entry = {
+      ...e,
+      classification: nextClass,
+      type: incoming ? "income" : "expense",
+    };
+    const msg = nextClass.startsWith("transfer_")
+      ? "Marcado como transferência própria."
+      : "Classificação restaurada como movimentação da conta.";
+    await persist(saveOccurrence(data, e, next), msg);
+  }
+
   function navigate(id: string) {
     setSection(id);
     setSearch("");
     setType("");
     setStatus("");
+    setOriginFilter("");
     setNotice("");
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
@@ -512,6 +577,9 @@ export default function FinanceApp() {
         if (options.length > 0 && !options.includes(nextClassification)) {
           throw new Error("Classificação incompatível com esta origem.");
         }
+        const nextCategory = fields.get("category")
+          ? String(fields.get("category"))
+          : editing.category;
         const incoming = [
           "account_income",
           "transfer_in",
@@ -521,6 +589,7 @@ export default function FinanceApp() {
         const next: Entry = {
           ...editing,
           description: String(fields.get("description")).trim(),
+          category: nextCategory,
           classification: nextClassification,
           type: incoming ? "income" : "expense",
         };
@@ -761,6 +830,47 @@ export default function FinanceApp() {
       section === "overview" ? e.recurring : !e.recurring,
     ),
   };
+  const entryOriginKey = (e: Entry) =>
+    e.origin?.source === "pluggy"
+      ? `pluggy:${e.origin.institution}:${e.origin.format}`
+      : "manual";
+
+  const pluggyOriginsMap = new Map<string, string>();
+  for (const acc of data.openFinance?.accounts ?? []) {
+    const key = `pluggy:${acc.institution}:${acc.format}`;
+    if (!pluggyOriginsMap.has(key)) {
+      pluggyOriginsMap.set(
+        key,
+        `${acc.institution} · ${acc.format === "card" ? "cartão" : "conta"}`,
+      );
+    }
+  }
+  for (const e of punctual) {
+    if (e.origin?.source === "pluggy") {
+      const key = `pluggy:${e.origin.institution}:${e.origin.format}`;
+      if (!pluggyOriginsMap.has(key)) {
+        pluggyOriginsMap.set(
+          key,
+          `${e.origin.institution} · ${e.origin.format === "card" ? "cartão" : "conta"}`,
+        );
+      }
+    }
+  }
+  const hasManualOrigin = punctual.some((e) => e.origin?.source !== "pluggy");
+  const originOptions = [
+    { value: "", label: "Todas as origens" },
+    ...Array.from(pluggyOriginsMap.entries())
+      .sort((a, b) => a[1].localeCompare(b[1], "pt-BR"))
+      .map(([value, label]) => ({ value, label })),
+    ...(hasManualOrigin
+      ? [{ value: "manual", label: "Lançamentos manuais" }]
+      : []),
+  ];
+  const resolvedOriginFilter =
+    originFilter && originOptions.some((o) => o.value === originFilter)
+      ? originFilter
+      : "";
+
   const filtered = punctual
     .filter(
       (e) =>
@@ -769,7 +879,9 @@ export default function FinanceApp() {
             .toLocaleLowerCase("pt-BR")
             .includes(search.toLocaleLowerCase("pt-BR"))) &&
         (!type || e.type === type) &&
-        (!status || e.status === status),
+        (!status || e.status === status) &&
+        (!resolvedOriginFilter ||
+          entryOriginKey(e) === resolvedOriginFilter),
     )
     .sort((a, b) => {
       const direction = sortOrder.endsWith("asc") ? 1 : -1;
@@ -786,6 +898,11 @@ export default function FinanceApp() {
     stats = months.map((m) => ({
       month: m,
       ...balances(scopedData, today, m),
+    })),
+    futureMonths = Array.from({ length: 6 }, (_, i) => monthShift(month, i)),
+    futureStats = futureMonths.map((m) => ({
+      month: m,
+      ...balances(scopedData, today, m),
     }));
   const categoryList = categoryOptions(data);
   const badge = (name: string) => (
@@ -797,6 +914,31 @@ export default function FinanceApp() {
   const sourceMap = new Map(data.entries.map((e) => [e.id, e]));
   const fixedRemainder = fixedIncome - fixedExpense;
   const isDeficit = fixedRemainder < 0;
+  const punctualScopeData: Ledger = {
+    ...data,
+    entries: data.entries.filter((e) => !e.recurring),
+  };
+  const punctualMonthSummary = balances(punctualScopeData, today, month);
+  const punctualNet = punctualMonthSummary.income - punctualMonthSummary.expense;
+  const realFree = fixedRemainder + punctualNet;
+  const availablePool = Math.max(0, fixedRemainder + punctualMonthSummary.income);
+  const thermometerUsedPct =
+    availablePool > 0
+      ? Math.round((punctualMonthSummary.expense / availablePool) * 100)
+      : punctualMonthSummary.expense > 0
+        ? 100
+        : 0;
+  const thermometerLevel =
+    realFree < 0 || thermometerUsedPct >= 90
+      ? "high"
+      : thermometerUsedPct >= 60
+        ? "mid"
+        : "low";
+  const showThermometer =
+    (fixedIncome > 0 || fixedExpense > 0) &&
+    (section === "transactions" ||
+      punctualMonthSummary.income > 0 ||
+      punctualMonthSummary.expense > 0);
   const installmentExpense = fixed
     .filter(
       (e) =>
@@ -1240,11 +1382,22 @@ export default function FinanceApp() {
               ) : (data.openFinance?.accounts.length ?? 0) > 0 ? (
                 <AccountsOverview
                   accounts={data.openFinance!.accounts}
+                  entries={data.entries}
                   lastSyncedAt={data.openFinance?.lastSyncedAt}
+                  bankUpdatedAt={data.openFinance?.bankUpdatedAt}
                   summary={summary}
                   month={month}
                   today={today}
                   monthLabel={monthLabel(month)}
+                  activeOriginFilter={resolvedOriginFilter}
+                  onFilterOrigin={(key) => {
+                    setOriginFilter((prev) => (prev === key ? "" : key));
+                    if (key) {
+                      document
+                        .getElementById("transactions")
+                        ?.scrollIntoView({ behavior: "smooth", block: "start" });
+                    }
+                  }}
                 />
               ) : (
                 <>
@@ -1314,35 +1467,107 @@ export default function FinanceApp() {
               <MonthlyEvolutionChart
                 key={`${section}-${month}`}
                 stats={stats}
+                futureStats={section === "overview" ? futureStats : undefined}
                 activeMonth={month}
                 mode={section === "overview" ? "overview" : "transactions"}
               />
               <EntriesPie
-                key={section}
+                key={`${section}-${punctual.some((e) => e.category !== "Outros") ? "cat" : "item"}`}
                 items={section === "overview" ? fixed : punctual}
                 categories={categoryList}
-                defaultGroupBy={section === "overview" ? "category" : "item"}
-                allowToggle={section === "overview"}
+                defaultGroupBy={
+                  section === "overview" ||
+                  punctual.some((e) => e.category !== "Outros")
+                    ? "category"
+                    : "item"
+                }
+                allowToggle={true}
               />
             </section>
+            {showThermometer && (
+              <section
+                className="budget-thermometer"
+                aria-label="Sobra real do mês"
+              >
+                <div className="budget-thermometer-head">
+                  <div>
+                    <h2>Sobra real do mês (Mensais + Pontuais)</h2>
+                    <p>
+                      Quanto da sua sobra mensal ainda está livre após os
+                      pontuais de {monthLabel(month)}.
+                    </p>
+                  </div>
+                  <span className={`of-due-pill is-${thermometerLevel === "high" ? "overdue" : thermometerLevel === "mid" ? "due_soon" : "paid"}`}>
+                    {realFree < 0
+                      ? "Acima da sobra mensal"
+                      : `${thermometerUsedPct}% da sobra usado`}
+                  </span>
+                </div>
+                <div className="budget-thermometer-track" aria-hidden="true">
+                  <div
+                    className={"budget-thermometer-fill is-" + thermometerLevel}
+                    style={{
+                      width: `${Math.min(100, Math.max(punctualMonthSummary.expense > 0 ? 3 : 0, thermometerUsedPct))}%`,
+                    }}
+                  />
+                </div>
+                <div className="budget-thermometer-metrics">
+                  <div>
+                    <small>Sobra dos mensais</small>
+                    <strong className={fixedRemainder >= 0 ? "income" : "expense"}>
+                      {money(fixedRemainder)}
+                    </strong>
+                  </div>
+                  <div>
+                    <small>Saldo dos pontuais</small>
+                    <strong className={punctualNet >= 0 ? "income" : ""}>
+                      {punctualNet >= 0 ? `+${money(punctualNet)}` : money(punctualNet)}
+                    </strong>
+                  </div>
+                  <div>
+                    <small>Livre no mês</small>
+                    <strong className={realFree < 0 ? "expense" : "income"}>
+                      {money(realFree)}
+                    </strong>
+                  </div>
+                </div>
+              </section>
+            )}
             {section === "transactions" && (
               <section id="transactions" className="transactions">
                 <div className="section-heading">
                   <div>
                     <h2>
                       Lançamentos pontuais{" "}
-                      <span className="count">{punctual.length}</span>
+                      <span className="count">
+                        {resolvedOriginFilter
+                          ? `${filtered.length} de ${punctual.length}`
+                          : punctual.length}
+                      </span>
                     </h2>
                     <p>Cada movimento, no seu lugar.</p>
                   </div>
                   <div className="section-actions">
+                    {resolvedOriginFilter && (
+                      <button
+                        type="button"
+                        className="quiet filter-clear-btn"
+                        onClick={() => setOriginFilter("")}
+                      >
+                        Limpar filtro
+                      </button>
+                    )}
                     <button className="quiet" onClick={add}>
                       <Icon name="plus" />
                       Adicionar
                     </button>
                   </div>
                 </div>
-                <div className="filters">
+                <div
+                  className={
+                    "filters" + (originOptions.length > 1 ? " has-origin" : "")
+                  }
+                >
                   <input
                     type="search"
                     aria-label="Buscar lançamento"
@@ -1369,6 +1594,14 @@ export default function FinanceApp() {
                       { value: "done", label: "Realizados" },
                     ]}
                   />
+                  {originOptions.length > 1 && (
+                    <Select
+                      label="Filtrar origem"
+                      value={resolvedOriginFilter}
+                      onChange={setOriginFilter}
+                      options={originOptions}
+                    />
+                  )}
                   <Select
                     label="Ordenar por"
                     value={sortOrder}
@@ -1394,70 +1627,100 @@ export default function FinanceApp() {
                         </tr>
                       </thead>
                       <tbody>
-                        {filtered.map((e) => (
-                          <tr key={e.key}>
-                            <td>
-                              <div className="entry-description">
-                                <span className={"entry-sign " + e.type}>
-                                  {e.type === "income" ? "↗" : "↘"}
-                                </span>
-                                <div>
-                                  <strong>{e.description}</strong>
-                                  <small>
-                                    {e.origin && (
-                                      <span className="origin-label">
-                                        {e.origin.source === "pluggy"
-                                          ? `${e.origin.institution} · ${e.origin.format === "card" ? "cartão" : "conta"}`
-                                          : `Nubank · ${e.origin.format === "card" ? "fatura" : "conta"}`}{" "}
-                                        ·{" "}
-                                        {
-                                          classificationLabels[
-                                            e.classification!
-                                          ]
-                                        }
-                                      </span>
-                                    )}
-                                    {e.key.includes("@") ? " · Recorrente" : ""}
-                                  </small>
+                        {filtered.map((e) => {
+                          const kind = entryKind(e);
+                          const canQuickTransfer =
+                            e.origin?.source === "pluggy" &&
+                            e.origin.format === "account" &&
+                            [
+                              "account_expense",
+                              "account_income",
+                              "transfer_out",
+                              "transfer_in",
+                            ].includes(kind);
+                          const isOwnTransfer =
+                            kind === "transfer_out" || kind === "transfer_in";
+                          return (
+                            <tr key={e.key}>
+                              <td className="cell-desc">
+                                <div className="entry-description">
+                                  <span className={"entry-sign " + e.type}>
+                                    {e.type === "income" ? "↗" : "↘"}
+                                  </span>
+                                  <div>
+                                    <strong>{e.description}</strong>
+                                    <small>
+                                      {e.origin && (
+                                        <span className="origin-label">
+                                          {e.origin.source === "pluggy"
+                                            ? `${e.origin.institution} · ${e.origin.format === "card" ? "cartão" : "conta"}`
+                                            : `Nubank · ${e.origin.format === "card" ? "fatura" : "conta"}`}{" "}
+                                          · {classificationLabels[kind]}
+                                        </span>
+                                      )}
+                                      {e.key.includes("@") ? " · Recorrente" : ""}
+                                    </small>
+                                    {e.category &&
+                                      e.category !== "Outros" &&
+                                      badge(e.category)}
+                                  </div>
                                 </div>
-                              </div>
-                            </td>
-                            <td>{dateLabel(e.date)}</td>
-                            <td>
-                              <span className={"status " + e.status}>
-                                {e.status === "done" ? "Realizado" : "Previsto"}
-                              </span>
-                            </td>
-                            <td
-                              className={
-                                "amount-cell " +
-                                (e.type === "income" ? "income" : "")
-                              }
-                            >
-                              {e.type === "income" ? "+" : "−"}{" "}
-                              {money(e.amount)}
-                            </td>
-                            <td>
-                              <div className="row-actions">
-                                <button
-                                  aria-label={"Editar " + e.description}
-                                  onClick={() => {
-                                    setEditing(e);
-                                    setPanel("entry");
-                                  }}
-                                >
-                                  Editar
-                                </button>
-                                <button
-                                  aria-label={"Excluir " + e.description}
-                                  onClick={() => setDeleting(e)}
-                                >
-                                  Excluir
-                                </button>
-                              </div>
-                            </td>
-                          </tr>
-                        ))}
+                              </td>
+                              <td className="cell-date">{dateLabel(e.date)}</td>
+                              <td className="cell-status">
+                                <span className={"status " + e.status}>
+                                  {e.status === "done"
+                                    ? "Realizado"
+                                    : "Previsto"}
+                                </span>
+                              </td>
+                              <td
+                                className={
+                                  "amount-cell cell-amount " +
+                                  (e.type === "income" ? "income" : "")
+                                }
+                              >
+                                {e.type === "income" ? "+" : "−"}{" "}
+                                {money(e.amount)}
+                              </td>
+                              <td className="cell-actions">
+                                <div className="row-actions">
+                                  {canQuickTransfer && (
+                                    <button
+                                      type="button"
+                                      className={
+                                        "row-action-transfer" +
+                                        (isOwnTransfer ? " is-active" : "")
+                                      }
+                                      onClick={() =>
+                                        void quickToggleTransfer(e)
+                                      }
+                                    >
+                                      {isOwnTransfer
+                                        ? "Desfazer transf."
+                                        : "Transf. própria"}
+                                    </button>
+                                  )}
+                                  <button
+                                    aria-label={"Editar " + e.description}
+                                    onClick={() => {
+                                      setEditing(e);
+                                      setPanel("entry");
+                                    }}
+                                  >
+                                    Editar
+                                  </button>
+                                  <button
+                                    aria-label={"Excluir " + e.description}
+                                    onClick={() => setDeleting(e)}
+                                  >
+                                    Excluir
+                                  </button>
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -1535,6 +1798,19 @@ export default function FinanceApp() {
                       required
                       maxLength={1000}
                       defaultValue={editing.description}
+                    />
+                  </label>
+                  <label>
+                    Categoria
+                    <Select
+                      label="Categoria"
+                      name="category"
+                      defaultValue={editing.category}
+                      options={categoryList.map((c) => ({
+                        value: c.name,
+                        label: c.name,
+                        color: c.color,
+                      }))}
                     />
                   </label>
                   {reclassifyOptions(editing).length > 1 && (
@@ -1855,6 +2131,7 @@ export default function FinanceApp() {
             onSync={async (dateFrom) => {
               await runOpenFinanceSync({ dateFrom, manual: true });
             }}
+            onSaveOwnerName={handleSaveOwnerName}
           />
         </Modal>
       )}

@@ -56,6 +56,7 @@ export function OpenFinancePanel({
   lastSummary,
   onRefreshStatus,
   onSync,
+  onSaveOwnerName,
 }: {
   data: Ledger;
   today: string;
@@ -68,12 +69,16 @@ export function OpenFinancePanel({
   lastSummary: string;
   onRefreshStatus: () => Promise<void>;
   onSync: (dateFrom: string) => Promise<void>;
+  onSaveOwnerName?: (ownerName: string) => Promise<void>;
 }) {
   const [dateFrom, setDateFrom] = useState(
     () =>
       data.openFinance?.syncFrom ??
       status?.defaultSyncFrom ??
       shiftDaysISO(today, -30),
+  );
+  const [ownerName, setOwnerName] = useState(
+    () => data.openFinance?.ownerName ?? "",
   );
   const [copied, setCopied] = useState(false);
   const [checking, setChecking] = useState(false);
@@ -83,6 +88,17 @@ export function OpenFinancePanel({
 
   const accounts = data.openFinance?.accounts ?? [];
   const lastSyncedAt = data.openFinance?.lastSyncedAt;
+  const bankUpdatedAt =
+    data.openFinance?.bankUpdatedAt ??
+    accounts
+      .map((acc) => acc.lastUpdatedAt)
+      .filter(
+        (ts): ts is string =>
+          typeof ts === "string" && Number.isFinite(Date.parse(ts)),
+      )
+      .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
+  const nextAutoSyncAt = data.openFinance?.nextAutoSyncAt;
+  const isMeuPluggy = Boolean(data.openFinance?.isMeuPluggy);
   const resolvedMonth = month ?? today.slice(0, 7);
   const overview = summarizeOpenFinanceOverview(accounts, resolvedMonth, today);
   const {
@@ -224,6 +240,42 @@ export function OpenFinancePanel({
                 : "Ainda não sincronizado"}
             </span>
           </div>
+
+          {(bankUpdatedAt || isMeuPluggy) && (
+            <div className="of-freshness-note">
+              {bankUpdatedAt && (
+                <span>
+                  Dados do banco:{" "}
+                  <strong>
+                    {new Date(bankUpdatedAt).toLocaleDateString("pt-BR", {
+                      day: "2-digit",
+                      month: "2-digit",
+                    })}{" "}
+                    às{" "}
+                    {new Date(bankUpdatedAt).toLocaleTimeString("pt-BR", {
+                      hour: "2-digit",
+                      minute: "2-digit",
+                    })}
+                  </strong>
+                  {nextAutoSyncAt &&
+                    ` · Próxima automática: ${new Date(nextAutoSyncAt).toLocaleDateString("pt-BR", { day: "2-digit", month: "2-digit" })} às ${new Date(nextAutoSyncAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`}
+                </span>
+              )}
+              {isMeuPluggy && (
+                <span>
+                  No conector Meu Pluggy os bancos atualizam automaticamente a
+                  cada 24h (a API não força atualização em tempo real).{" "}
+                  <a
+                    href="https://meu.pluggy.ai"
+                    target="_blank"
+                    rel="noreferrer"
+                  >
+                    Abrir Meu Pluggy
+                  </a>
+                </span>
+              )}
+            </div>
+          )}
 
           {accounts.length > 0 ? (
             <>
@@ -535,6 +587,27 @@ export function OpenFinancePanel({
               A sincronização automática roda ao abrir o Órbita (a cada 15 min)
               sem duplicar transações já importadas ou excluídas.
             </p>
+            {onSaveOwnerName && (
+              <div className="of-owner-rule">
+                <label>
+                  Nome do titular p/ PIX próprio (opcional)
+                  <input
+                    type="text"
+                    placeholder="Ex.: Lucas Rosa da Silva"
+                    maxLength={120}
+                    value={ownerName}
+                    onChange={(e) => setOwnerName(e.target.value)}
+                  />
+                </label>
+                <button
+                  type="button"
+                  disabled={busy || syncing}
+                  onClick={() => void onSaveOwnerName(ownerName)}
+                >
+                  Aplicar
+                </button>
+              </div>
+            )}
           </div>
 
           {syncError && (

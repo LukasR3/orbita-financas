@@ -547,6 +547,22 @@ a.brand:hover .orbita-logo {
 .evo-head {
   align-items: flex-start;
   margin-bottom: 0;
+  flex-wrap: wrap;
+}
+.evo-head-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  justify-content: flex-end;
+}
+.evo-head-controls .segmented-control {
+  padding: 2px;
+}
+.evo-head-controls .segmented-control button {
+  padding: 4px 9px;
+  font-size: 11px;
+  min-height: 26px;
 }
 .evo-legend {
   display: flex;
@@ -555,7 +571,7 @@ a.brand:hover .orbita-logo {
   font-size: 11px;
   color: var(--muted);
   flex-shrink: 0;
-  padding-top: 3px;
+  padding-top: 1px;
 }
 .evo-legend span {
   display: inline-flex;
@@ -1005,11 +1021,96 @@ meter::-moz-meter-bar {
   margin-left: 5px;
   vertical-align: middle;
 }
+.row-action-transfer.is-active {
+  color: var(--purple);
+  border-color: rgba(184, 154, 242, 0.4);
+  background: rgba(184, 154, 242, 0.12);
+}
+.budget-thermometer {
+  margin-top: 20px;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  padding: 18px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.budget-thermometer-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+.budget-thermometer-head h2 {
+  font-size: 14px;
+  font-weight: 600;
+  margin: 0;
+}
+.budget-thermometer-head p {
+  font-size: 11px;
+  color: var(--muted);
+  margin: 3px 0 0;
+}
+.budget-thermometer-track {
+  height: 7px;
+  border-radius: 999px;
+  background: #221d2d;
+  overflow: hidden;
+}
+.budget-thermometer-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+.budget-thermometer-fill.is-low {
+  background: var(--green);
+}
+.budget-thermometer-fill.is-mid {
+  background: var(--amber);
+}
+.budget-thermometer-fill.is-high {
+  background: var(--rose);
+}
+.budget-thermometer-metrics {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.budget-thermometer-metrics small {
+  display: block;
+  font-size: 11px;
+  color: var(--muted);
+}
+.budget-thermometer-metrics strong {
+  display: block;
+  font-size: 16px;
+  font-weight: 600;
+  margin-top: 2px;
+}
+.budget-thermometer-metrics strong.income {
+  color: var(--green);
+}
+.budget-thermometer-metrics strong.expense {
+  color: var(--rose);
+}
 .filters {
   display: grid;
   grid-template-columns: 1.7fr repeat(3, minmax(0, 1fr));
   gap: 10px;
   padding: 0 23px 20px;
+}
+.filters.has-origin {
+  grid-template-columns: 1.5fr repeat(4, minmax(0, 1fr));
+}
+.filter-clear-btn {
+  min-height: 36px;
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--purple);
+  border-color: rgba(184, 154, 242, 0.35);
 }
 .filters input,
 .filters select {
@@ -1314,6 +1415,12 @@ dialog form label {
   .filters {
     grid-template-columns: 1fr 1fr;
   }
+  .filters.has-origin {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .filters.has-origin input {
+    grid-column: 1 / -1;
+  }
   .chart-panel {
     padding: 19px;
   }
@@ -1511,12 +1618,87 @@ dialog form label {
   .filters .custom-select:last-child {
     grid-column: 1/-1;
   }
+  .filters.has-origin .custom-select:last-child {
+    grid-column: auto;
+  }
+  .table-scroll {
+    overflow-x: visible;
+  }
   .entries-table {
-    min-width: 670px;
+    min-width: 0;
+    width: 100%;
+    display: block;
+  }
+  .entries-table thead {
+    display: none;
+  }
+  .entries-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 0 16px 18px;
+  }
+  .entries-table tr {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "desc amount"
+      "date status"
+      "actions actions";
+    gap: 8px 12px;
+    align-items: center;
+    padding: 14px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.02);
   }
   .entries-table td,
-  .entries-table th {
-    padding: 14px 12px;
+  .entries-table td:first-child {
+    padding: 0;
+    border: 0;
+    white-space: normal;
+  }
+  .entries-table td.cell-desc {
+    grid-area: desc;
+    min-width: 0;
+  }
+  .entries-table td.cell-amount {
+    grid-area: amount;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .entries-table td.cell-date {
+    grid-area: date;
+    font-size: 11px;
+    color: var(--muted);
+  }
+  .entries-table td.cell-status {
+    grid-area: status;
+    justify-self: end;
+  }
+  .entries-table td.cell-actions {
+    grid-area: actions;
+    border-top: 1px solid var(--line);
+    padding-top: 10px;
+  }
+  .entries-table td.cell-actions .row-actions {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  .entry-description strong {
+    max-width: none;
+    min-width: 0;
+  }
+  .budget-thermometer {
+    padding: 16px 18px;
+  }
+  .budget-thermometer-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .budget-thermometer-metrics div:last-child {
+    grid-column: 1 / -1;
+    padding-top: 8px;
+    border-top: 1px solid var(--line);
   }
   .empty-list {
     padding: 28px 18px;
@@ -2846,6 +3028,28 @@ dialog form fieldset > .form-stack:first-child > label:first-child {
   background: var(--green);
   box-shadow: 0 0 8px rgba(74, 212, 154, 0.5);
 }
+.of-freshness-note {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.02);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.of-freshness-note strong {
+  color: var(--text);
+  font-weight: 550;
+}
+.of-freshness-note a {
+  color: var(--purple);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
 .of-modal-kpis {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -3061,6 +3265,22 @@ dialog form fieldset > .form-stack:first-child > label:first-child {
 }
 .of-sync-controls .custom-calendar {
   margin-top: 7px;
+}
+.of-owner-rule {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+.of-owner-rule label {
+  flex: 1;
+  min-width: 210px;
+  margin-top: 0;
+}
+.of-owner-rule button {
+  min-height: 44px;
+  padding: 0 16px;
 }
 .of-connected {
   display: flex;
@@ -3454,11 +3674,73 @@ dialog form fieldset > .form-stack:first-child > label:first-child {
   color: var(--green);
 }
 .of-past-bills-empty {
-  border-top: 1px solid var(--line);
-  padding-top: 10px;
   margin: 0;
   font-size: 11px;
   color: var(--muted);
+}
+.of-open-cycle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px dashed rgba(184, 154, 242, 0.28);
+  background: rgba(184, 154, 242, 0.045);
+  font-variant-numeric: tabular-nums;
+}
+.of-open-cycle div {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.of-open-cycle span {
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--text);
+}
+.of-open-cycle small {
+  font-size: 10px;
+  color: var(--muted);
+}
+.of-open-cycle strong {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--purple);
+  white-space: nowrap;
+}
+.of-bank-bill-foot {
+  border-top: 1px solid var(--line);
+  padding-top: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.of-bank-bill-foot .of-past-bills {
+  border-top: 0;
+  padding-top: 0;
+}
+.of-card-filter-btn {
+  align-self: flex-start;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--line-strong);
+  border-radius: 7px;
+  padding: 5px 10px;
+  min-height: 29px;
+  font-size: 11px;
+  font-weight: 550;
+  color: var(--muted);
+}
+.of-card-filter-btn:hover {
+  color: var(--text);
+  border-color: rgba(184, 154, 242, 0.4);
+  background: rgba(184, 154, 242, 0.08);
+}
+.of-card-filter-btn.is-active {
+  color: var(--purple);
+  border-color: rgba(184, 154, 242, 0.45);
+  background: rgba(184, 154, 242, 0.14);
 }
 .of-cashflow-strip {
   display: grid;

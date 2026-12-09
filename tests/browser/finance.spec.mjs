@@ -194,6 +194,10 @@ test("fixos simples, pontuais separados, persistência e recorrência", async ({
   await expect(pieCenter).toContainText("88%");
   await expect(pieCenter).toContainText("5.000,00");
   await expect(page.locator(".evo-period-foot")).toContainText("Acumulado (6m)");
+  await page.getByRole("button", { name: "Próximos 6m", exact: true }).click();
+  await expect(page.locator(".evo-period-foot")).toContainText("Projeção (6m)");
+  await page.getByRole("button", { name: "Últimos 6m", exact: true }).click();
+  await expect(page.locator(".evo-period-foot")).toContainText("Acumulado (6m)");
   const mensaisChartLeft = await page.locator("#insights .chart-panel").nth(0).boundingBox();
   const mensaisChartRight = await page.locator("#insights .chart-panel").nth(1).boundingBox();
   const mensaisListLeft = await page.locator(".fixed-lists .fixed-list").nth(0).boundingBox();
@@ -243,6 +247,7 @@ test("fixos simples, pontuais separados, persistência e recorrência", async ({
   await expect(page.locator(".fixed-remainder strong")).toContainText(
     "3.760,10",
   );
+  await expect(page.locator(".budget-thermometer")).toContainText("3.639,60");
   await expect(
     page.locator(".fixed-list").getByText("Presente", { exact: true }),
   ).toHaveCount(0);
@@ -570,8 +575,22 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
         dateFrom: `${month}-01`,
         dateTo: `${month}-10`,
         items: [
-          { id: "item-bra", connectorName: "Banco Bradesco", status: "UPDATED" },
-          { id: "item-nu", connectorName: "Nu Pagamentos S.A.", status: "UPDATED" },
+          {
+            id: "item-bra",
+            connectorId: 200,
+            connectorName: "MeuPluggy",
+            status: "UPDATED",
+            lastUpdatedAt: "2026-12-08T20:06:00.000Z",
+            nextAutoSyncAt: "2026-12-09T20:06:00.000Z",
+          },
+          {
+            id: "item-nu",
+            connectorId: 200,
+            connectorName: "MeuPluggy",
+            status: "UPDATED",
+            lastUpdatedAt: "2026-12-08T20:04:00.000Z",
+            nextAutoSyncAt: "2026-12-09T20:04:00.000Z",
+          },
         ],
         accounts: [
           {
@@ -583,6 +602,7 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
             subtype: "CHECKING_ACCOUNT",
             number: "0001-9",
             balance: 3500,
+            lastUpdatedAt: "2026-12-08T20:06:00.000Z",
           },
           {
             id: "acc-bra-sav",
@@ -667,7 +687,7 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
                   d.setDate(d.getDate() + 3);
                   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
                 })(),
-                closingDate: `${month}-01`,
+                closingDate: `${month}-03`,
                 totalAmount: 45677,
               },
             ],
@@ -700,6 +720,47 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
             type: "DEBIT",
             status: "POSTED",
           },
+          {
+            id: "tx-nu-pending-open",
+            itemId: "item-nu",
+            accountId: "acc-nu-card",
+            institution: "Nubank",
+            accountName: "gold",
+            format: "card",
+            date: `${month}-04`,
+            description: "Mercadolivre",
+            amountCents: 26999,
+            type: "DEBIT",
+            status: "PENDING",
+            installmentNumber: 2,
+            totalInstallments: 10,
+          },
+          {
+            id: "tx-bra-own-out",
+            itemId: "item-bra",
+            accountId: "acc-bra-chk",
+            institution: "Bradesco",
+            accountName: "Conta Corrente",
+            format: "account",
+            date: `${month}-05`,
+            description: "PIX ENVIADO Lucas",
+            amountCents: -3500,
+            type: "DEBIT",
+            status: "POSTED",
+          },
+          {
+            id: "tx-nu-own-in",
+            itemId: "item-nu",
+            accountId: "acc-nu-chk",
+            institution: "Nubank",
+            accountName: "NuConta",
+            format: "account",
+            date: `${month}-05`,
+            description: "Transferência Recebida Lucas",
+            amountCents: 3500,
+            type: "CREDIT",
+            status: "POSTED",
+          },
         ],
       }),
     });
@@ -711,6 +772,7 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
   // Visão geral Open Finance: soma das contas bancárias e fatura real do mês (sem somar parcelas futuras no hero)
   const accountsOverview = page.locator(".of-overview");
   await expect(accountsOverview).toBeVisible();
+  await expect(accountsOverview.locator(".of-head-pill").first()).toContainText("Banco ");
   await expect(accountsOverview.locator(".of-card .balance-number").first()).toContainText(
     "1.535,00",
   );
@@ -739,6 +801,8 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
   await expect(nuBillCard).toContainText("Vencimento:");
   await expect(nuBillCard).toContainText("Fechamento:");
   await expect(nuBillCard).toContainText("95% do limite comprometido");
+  await expect(nuBillCard).toContainText("Próxima fatura (em aberto)");
+  await expect(nuBillCard).toContainText("269,99");
   await expect(nuBillCard).toContainText("Sem histórico anterior retornado pelo banco");
 
   const braBillCard = bankBillCards.nth(1);
@@ -749,6 +813,11 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
   await expect(braBillCard).toContainText("Fatura zerada");
   await expect(braBillCard).toContainText("42% do limite comprometido");
 
+  // Pareamento automático de transferência própria não infla Entradas/Gastos em Pontuais
+  const cashflowStrip = accountsOverview.locator(".of-cashflow-strip");
+  await expect(cashflowStrip.locator("article").nth(0)).toContainText("1.200,00");
+  await expect(cashflowStrip.locator("article").nth(1)).toContainText("519,99");
+
   // Expande Bradesco para ver os subtipos das contas
   await accountsOverview.getByRole("button", { name: /Bradesco/ }).click();
   await expect(accountsOverview.locator(".of-subaccounts")).toContainText("Conta corrente");
@@ -756,6 +825,24 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
 
   await expect(page.locator(".entries-table")).toContainText("Bradesco · conta");
   await expect(page.locator(".entries-table")).toContainText("Nubank · cartão");
+  await expect(page.locator(".entries-table")).toContainText("Mercadolivre (2/10)");
+  await expect(page.locator(".entries-table")).toContainText("Transferência própria");
+  await expect(page.locator(".entries-table")).toContainText("Alimentação");
+  await expect(page.locator(".entries-table")).toContainText("Compras");
+
+  // Pizza de Pontuais com toggle Por categoria / Por item funcionando
+  await expect(page.locator(".entries-pie .pie-legend")).toContainText("Alimentação");
+  await expect(page.locator(".entries-pie .pie-legend")).toContainText("Compras");
+  await page.locator(".entries-pie").getByRole("button", { name: "Por item", exact: true }).click();
+  await expect(page.locator(".entries-pie .pie-legend")).toContainText("Mercadolivre (2/10)");
+  await page.locator(".entries-pie").getByRole("button", { name: "Por categoria", exact: true }).click();
+
+  // Atalho 1-clique Transf. própria / Desfazer transf.
+  const pixRecebidoRow = page.locator(".entries-table tbody tr").filter({ hasText: "Pix recebido" });
+  await pixRecebidoRow.getByRole("button", { name: "Transf. própria", exact: true }).click();
+  await expect(cashflowStrip.locator("article").nth(0)).toContainText("0,00");
+  await pixRecebidoRow.getByRole("button", { name: "Desfazer transf.", exact: true }).click();
+  await expect(cashflowStrip.locator("article").nth(0)).toContainText("1.200,00");
 
   const pontuaisChartLeft = await page.locator(".charts-grid .chart-panel").nth(0).boundingBox();
   const pontuaisChartRight = await page.locator(".charts-grid .chart-panel").nth(1).boundingBox();
@@ -783,9 +870,20 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
   await expect(braBillCard.locator(".of-past-bills")).toContainText("1.850,00");
   await expect(braBillCard.locator(".of-past-bills")).toContainText("Paga");
 
+  // Clicar no card do Nubank filtra apenas compras do cartão Nubank e Limpar filtro restaura tudo
+  await nuBillCard.getByRole("button", { name: "Ver compras no extrato", exact: true }).click();
+  await expect(nuBillCard.getByRole("button", { name: "Filtrando este cartão ×", exact: true })).toBeVisible();
+  await expect(page.locator(".entries-table")).toContainText("Mercadolivre (2/10)");
+  await expect(page.locator(".entries-table")).toContainText("Mercado");
+  await expect(page.locator(".entries-table")).not.toContainText("Pix recebido");
+  await page.getByRole("button", { name: "Limpar filtro", exact: true }).click();
+  await expect(page.locator(".entries-table")).toContainText("Pix recebido");
+
   await page.getByRole("button", { name: "Open Finance", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Open Finance · Meu Pluggy" });
   await expect(dialog).toContainText("2 conexões configuradas");
+  await expect(dialog.locator(".of-freshness-note")).toContainText("Dados do banco:");
+  await expect(dialog.locator(".of-freshness-note a[href='https://meu.pluggy.ai']")).toBeVisible();
   await expect(dialog.locator(".of-modal-kpis")).toContainText("Em conta");
   await expect(dialog.locator(".of-modal-kpis")).toContainText("Faturas do mês");
   await expect(dialog.locator(".of-modal-kpis")).toContainText("456,77");
@@ -801,12 +899,21 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
   await page.screenshot({ path: testInfo.outputPath("open-finance-modal-desktop.png") });
   await dialog.getByRole("button", { name: "Sincronizar agora", exact: true }).click();
   await expect(dialog).toContainText("Nenhum lançamento novo encontrado");
+  await dialog.getByLabel("Nome do titular p/ PIX próprio (opcional)", { exact: true }).fill("Lucas Silva");
+  await dialog.getByRole("button", { name: "Aplicar", exact: true }).click();
+  await expect(dialog).toContainText("Regra do titular salva");
   await dialog.getByRole("button", { name: "Fechar" }).click();
 
   await page.setViewportSize({ width: 390, height: 844 });
   await expect
     .poll(() =>
-      page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+      page.evaluate(() => {
+        const table = document.querySelector(".entries-table");
+        return (
+          document.documentElement.scrollWidth <= window.innerWidth &&
+          (!table || table.scrollWidth <= window.innerWidth)
+        );
+      }),
     )
     .toBe(true);
   await page.screenshot({ path: testInfo.outputPath("pontuais-mobile.png"), fullPage: true });

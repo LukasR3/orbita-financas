@@ -92,6 +92,7 @@ export type PluggyOrigin = {
   institution: string;
   accountName: string;
   format: "account" | "card";
+  pending?: boolean;
 };
 export type Origin = CsvOrigin | PluggyOrigin;
 export type OpenFinanceBill = {
@@ -122,6 +123,10 @@ export type OpenFinanceAccount = {
 };
 export type OpenFinanceState = {
   lastSyncedAt?: string;
+  bankUpdatedAt?: string;
+  nextAutoSyncAt?: string;
+  isMeuPluggy?: boolean;
+  ownerName?: string;
   syncFrom?: string;
   seenIds: string[];
   accounts: OpenFinanceAccount[];
@@ -758,6 +763,15 @@ export function validateBankData(d: Ledger) {
       (of.lastSyncedAt !== undefined &&
         (typeof of.lastSyncedAt !== "string" ||
           !Number.isFinite(Date.parse(of.lastSyncedAt)))) ||
+      (of.bankUpdatedAt !== undefined &&
+        (typeof of.bankUpdatedAt !== "string" ||
+          !Number.isFinite(Date.parse(of.bankUpdatedAt)))) ||
+      (of.nextAutoSyncAt !== undefined &&
+        (typeof of.nextAutoSyncAt !== "string" ||
+          !Number.isFinite(Date.parse(of.nextAutoSyncAt)))) ||
+      (of.isMeuPluggy !== undefined && typeof of.isMeuPluggy !== "boolean") ||
+      (of.ownerName !== undefined &&
+        (typeof of.ownerName !== "string" || of.ownerName.length > 120)) ||
       (of.syncFrom !== undefined && !validDate(of.syncFrom)) ||
       !Array.isArray(of.seenIds) ||
       of.seenIds.length > 50000 ||
@@ -868,6 +882,7 @@ export function validateBankData(d: Ledger) {
           !str(o.institution, 120) ||
           !str(o.accountName, 160) ||
           !["account", "card"].includes(o.format) ||
+          (o.pending !== undefined && typeof o.pending !== "boolean") ||
           !pluggySeen.has(o.externalId) ||
           pluggyExternal.has(o.externalId)
         )

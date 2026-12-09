@@ -51,25 +51,36 @@ function shortMonth(m: string): string {
 
 export function MonthlyEvolutionChart({
   stats,
+  futureStats,
   activeMonth,
   mode,
 }: {
   stats: MonthlyEvolutionDatum[];
+  futureStats?: MonthlyEvolutionDatum[];
   activeMonth: string;
   mode: "overview" | "transactions";
 }) {
   const [hoveredMonth, setHoveredMonth] = useState<string | null>(null);
   const [pinnedMonth, setPinnedMonth] = useState<string | null>(null);
+  const [horizon, setHorizon] = useState<"past" | "future">("past");
+
+  const hasFuture = mode === "overview" && Boolean(futureStats?.length);
+  const activeHorizon = hasFuture ? horizon : "past";
+  const visibleStats =
+    activeHorizon === "future" && futureStats ? futureStats : stats;
 
   const inspectedMonth = hoveredMonth ?? pinnedMonth ?? activeMonth;
   const inspected =
-    stats.find((s) => s.month === inspectedMonth) ?? stats[stats.length - 1];
+    visibleStats.find((s) => s.month === inspectedMonth) ??
+    (activeHorizon === "future"
+      ? visibleStats[0]
+      : visibleStats[visibleStats.length - 1]);
   const isInteracting = Boolean(hoveredMonth || pinnedMonth);
   const tooltipMonth = hoveredMonth ?? pinnedMonth;
 
   const max = Math.max(
     1,
-    ...stats.flatMap((s) => [
+    ...visibleStats.flatMap((s) => [
       s.income + s.plannedIncome,
       s.expense + s.plannedExpense,
     ]),
@@ -89,11 +100,11 @@ export function MonthlyEvolutionChart({
   const inspectedNetClass =
     inspectedNet > 0 ? "is-pos" : inspectedNet < 0 ? "is-neg" : "is-zero";
 
-  const totalIn6m = stats.reduce(
+  const totalIn6m = visibleStats.reduce(
     (sum, s) => sum + s.income + s.plannedIncome,
     0,
   );
-  const totalOut6m = stats.reduce(
+  const totalOut6m = visibleStats.reduce(
     (sum, s) => sum + s.expense + s.plannedExpense,
     0,
   );
@@ -112,19 +123,53 @@ export function MonthlyEvolutionChart({
           </h2>
           <p>
             {mode === "overview"
-              ? "Entradas e despesas mensais · últimos 6 meses"
+              ? activeHorizon === "future"
+                ? "Projeção de entradas e despesas · próximos 6 meses"
+                : "Entradas e despesas mensais · últimos 6 meses"
               : "Entradas e despesas · últimos 6 meses"}
           </p>
         </div>
-        <div className="evo-legend">
-          <span>
-            <i className="income-bg" />
-            {inLabel}
-          </span>
-          <span>
-            <i className="purple-bg" />
-            {outLabel}
-          </span>
+        <div className="evo-head-controls">
+          {hasFuture && (
+            <div
+              className="segmented-control"
+              role="group"
+              aria-label="Horizonte do gráfico"
+            >
+              <button
+                type="button"
+                aria-pressed={activeHorizon === "past"}
+                onClick={() => {
+                  setHorizon("past");
+                  setHoveredMonth(null);
+                  setPinnedMonth(null);
+                }}
+              >
+                Últimos 6m
+              </button>
+              <button
+                type="button"
+                aria-pressed={activeHorizon === "future"}
+                onClick={() => {
+                  setHorizon("future");
+                  setHoveredMonth(null);
+                  setPinnedMonth(null);
+                }}
+              >
+                Próximos 6m
+              </button>
+            </div>
+          )}
+          <div className="evo-legend">
+            <span>
+              <i className="income-bg" />
+              {inLabel}
+            </span>
+            <span>
+              <i className="purple-bg" />
+              {outLabel}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -171,7 +216,7 @@ export function MonthlyEvolutionChart({
           className="evo-bars-grid"
           data-interacting={isInteracting ? "true" : "false"}
         >
-          {stats.map((s, idx) => {
+          {visibleStats.map((s, idx) => {
             const totalIn = s.income + s.plannedIncome;
             const totalOut = s.expense + s.plannedExpense;
             const net = totalIn - totalOut;
@@ -179,7 +224,7 @@ export function MonthlyEvolutionChart({
             const isCurrent = s.month === activeMonth;
             const netState = net > 0 ? "is-pos" : net < 0 ? "is-neg" : "is-zero";
             const alignClass =
-              idx < Math.ceil(stats.length / 2)
+              idx < Math.ceil(visibleStats.length / 2)
                 ? "is-side-right"
                 : "is-side-left";
 
@@ -283,7 +328,9 @@ export function MonthlyEvolutionChart({
 
       {(totalIn6m > 0 || totalOut6m > 0) && (
         <div className="evo-period-foot">
-          <span className="evo-period-label">Acumulado (6m)</span>
+          <span className="evo-period-label">
+            {activeHorizon === "future" ? "Projeção (6m)" : "Acumulado (6m)"}
+          </span>
           <div className="evo-period-metrics">
             <span>
               <small>{inLabel}</small>

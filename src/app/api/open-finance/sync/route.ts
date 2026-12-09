@@ -18,7 +18,7 @@ export async function POST(request: Request) {
     );
   }
 
-  let body: { dateFrom?: unknown; dateTo?: unknown } = {};
+  let body: { dateFrom?: unknown; dateTo?: unknown; refresh?: unknown } = {};
   try {
     const text = await request.text();
     if (text.trim()) body = JSON.parse(text) as typeof body;
@@ -52,8 +52,10 @@ export async function POST(request: Request) {
 
   const dateFrom = rawFrom > dateTo ? dateTo : rawFrom;
 
+  const refresh = body.refresh === true;
+
   try {
-    const payload = await syncPluggyFromServer({ dateFrom, dateTo });
+    const payload = await syncPluggyFromServer({ dateFrom, dateTo, refresh });
     return Response.json(payload);
   } catch (error) {
     const message =

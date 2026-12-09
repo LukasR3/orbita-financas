@@ -27,7 +27,9 @@ type PluggyConfig = {
 type RawPluggyItem = {
   id: string;
   status?: string;
+  executionStatus?: string;
   lastUpdatedAt?: string;
+  nextAutoSyncAt?: string | null;
   connector?: { id?: number; name?: string };
 };
 
@@ -164,6 +166,63 @@ async function pluggyGet<T>(path: string, apiKey: string): Promise<T> {
   return (await res.json()) as T;
 }
 
+async function pluggyPatch<T>(
+  path: string,
+  apiKey: string,
+  body: Record<string, unknown> = {},
+): Promise<{ ok: boolean; status: number; data: T | null }> {
+  const url = path.startsWith("http") ? path : `${PLUGGY_API_BASE}${path}`;
+  const res = await fetch(url, {
+    method: "PATCH",
+    headers: {
+      "Content-Type": "application/json",
+      "X-API-KEY": apiKey,
+    },
+    body: JSON.stringify(body),
+    cache: "no-store",
+  });
+  const data = (await res.json().catch(() => null)) as T | null;
+  return { ok: res.ok, status: res.status, data };
+}
+
+function isMeuPluggyItem(item: RawPluggyItem): boolean {
+  if (item.connector?.id === 200) return true;
+  const norm = (item.connector?.name ?? "").trim().toLowerCase();
+  return norm === "meupluggy" || norm === "meu pluggy";
+}
+
+async function tryRefreshDirectItem(
+  itemId: string,
+  initialItem: RawPluggyItem,
+  apiKey: string,
+): Promise<RawPluggyItem> {
+  // Itens proxy do MeuPluggy (connectorId 200) não aceitam PATCH /items/{id}
+  if (isMeuPluggyItem(initialItem)) return initialItem;
+  try {
+    const patchRes = await pluggyPatch<RawPluggyItem>(
+      `/items/${encodeURIComponent(itemId)}`,
+      apiKey,
+      {},
+    );
+    if (!patchRes.ok) return initialItem;
+    let current = patchRes.data ?? initialItem;
+    for (
+      let attempt = 0;
+      attempt < 4 && current.status === "UPDATING";
+      attempt += 1
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      current = await pluggyGet<RawPluggyItem>(
+        `/items/${encodeURIComponent(itemId)}`,
+        apiKey,
+      );
+    }
+    return current;
+  } catch {
+    return initialItem;
+  }
+}
+
 async function fetchPluggyBills(
   apiKey: string,
   accountId: string,
@@ -244,9 +303,11 @@ async function fetchPluggyTransactions(
 export async function syncPluggyFromServer({
   dateFrom,
   dateTo,
+  refresh = false,
 }: {
   dateFrom: string;
   dateTo: string;
+  refresh?: boolean;
 }): Promise<PluggySyncPayload> {
   const cfg = getPluggyConfig();
   if (!cfg.clientId || !cfg.clientSecret || !cfg.itemIds.length) {
@@ -259,16 +320,23 @@ export async function syncPluggyFromServer({
   const transactions: PluggyNormalizedTransaction[] = [];
 
   for (const itemId of cfg.itemIds) {
-    const item = await pluggyGet<RawPluggyItem>(
+    const initialItem = await pluggyGet<RawPluggyItem>(
       `/items/${encodeURIComponent(itemId)}`,
       apiKey,
     );
+    const item = refresh
+      ? await tryRefreshDirectItem(itemId, initialItem, apiKey)
+      : initialItem;
     const connectorName = item.connector?.name?.trim() || "Meu Pluggy";
     items.push({
       id: item.id || itemId,
+      ...(typeof item.connector?.id === "number"
+        ? { connectorId: item.connector.id }
+        : {}),
       connectorName,
       status: item.status || "UNKNOWN",
       ...(item.lastUpdatedAt ? { lastUpdatedAt: item.lastUpdatedAt } : {}),
+      ...(item.nextAutoSyncAt ? { nextAutoSyncAt: item.nextAutoSyncAt } : {}),
     });
 
     const accountsRes = await pluggyGet<{ results?: RawPluggyAccount[] }>(

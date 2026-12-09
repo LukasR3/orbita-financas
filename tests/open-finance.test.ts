@@ -12,11 +12,15 @@ import {
   formatPluggyDescription,
   groupBankAccounts,
   inferInstitutionName,
+  inferPluggyCategory,
   institutionTheme,
   mergePluggySync,
+  recategorizePluggyEntries,
   reclassifyOptions,
+  reconcileOwnAccountTransfers,
   summarizeCardBillForMonth,
   summarizeCreditCards,
+  summarizeOpenCardCycles,
   summarizeOpenFinanceOverview,
   type PluggyNormalizedTransaction,
   type PluggySyncPayload,
@@ -646,4 +650,502 @@ test("separa fatura do mês do limite comprometido com parcelas futuras e fatura
   assert.equal(ov.nextDue?.card.institution, "Nubank");
   // Em conta (849,98) - fatura do mês (456,77) = +393,21
   assert.equal(ov.netAfterCards, 84998 - 45677);
+});
+
+test("importa compras PENDING de cartão na fatura aberta e preserva horários reais do MeuPluggy", () => {
+  const initial = emptyLedger();
+  const payload: PluggySyncPayload = {
+    syncedAt: "2026-12-08T23:37:20.000Z",
+    dateFrom: "2026-12-01",
+    dateTo: "2026-12-08",
+    items: [
+      {
+        id: "item-nu",
+        connectorId: 200,
+        connectorName: "MeuPluggy",
+        status: "UPDATED",
+        lastUpdatedAt: "2026-12-08T20:04:55.689Z",
+        nextAutoSyncAt: "2026-12-09T20:04:55.689Z",
+      },
+      {
+        id: "item-bra",
+        connectorId: 200,
+        connectorName: "MeuPluggy",
+        status: "UPDATED",
+        lastUpdatedAt: "2026-12-08T20:06:08.116Z",
+        nextAutoSyncAt: "2026-12-09T20:06:08.116Z",
+      },
+    ],
+    accounts: [
+      {
+        id: "acc-nu-card",
+        itemId: "item-nu",
+        institution: "Nubank",
+        name: "gold",
+        format: "card",
+        balance: 853339,
+        lastUpdatedAt: "2026-12-08T20:04:55.689Z",
+      },
+    ],
+    transactions: [
+      tx({
+        id: "card-open-bill-1",
+        itemId: "item-nu",
+        accountId: "acc-nu-card",
+        institution: "Nubank",
+        accountName: "gold",
+        format: "card",
+        date: "2026-12-08",
+        description: "Mercadolivre*Mercadol",
+        amountCents: 26999,
+        type: "DEBIT",
+        status: "PENDING",
+        installmentNumber: 2,
+        totalInstallments: 10,
+      }),
+      tx({
+        id: "card-open-bill-pay",
+        itemId: "item-nu",
+        accountId: "acc-nu-card",
+        institution: "Nubank",
+        accountName: "gold",
+        format: "card",
+        date: "2026-12-08",
+        description: "Pagamento recebido",
+        amountCents: -45677,
+        type: "CREDIT",
+        status: "PENDING",
+      }),
+      tx({
+        id: "chk-pending-1",
+        itemId: "item-bra",
+        accountId: "acc-bra-chk",
+        institution: "Bradesco",
+        accountName: "Conta Corrente",
+        format: "account",
+        date: "2026-12-08",
+        description: "Agendamento futuro",
+        amountCents: -5000,
+        type: "DEBIT",
+        status: "PENDING",
+      }),
+    ],
+  };
+
+  let seq = 0;
+  const merged = mergePluggySync(initial, payload, () => String(++seq));
+  assert.equal(merged.addedVisible, 1);
+  assert.equal(merged.ignoredCardPayments, 1);
+  assert.equal(merged.skippedPending, 1);
+  assert.equal(
+    merged.ledger.entries[0].description,
+    "Mercadolivre*Mercadol (2/10)",
+  );
+  assert.equal(merged.ledger.entries[0].classification, "card_purchase");
+  assert.equal(merged.ledger.openFinance?.isMeuPluggy, true);
+  assert.equal(
+    merged.ledger.openFinance?.bankUpdatedAt,
+    "2026-12-08T20:06:08.116Z",
+  );
+  assert.equal(
+    merged.ledger.openFinance?.nextAutoSyncAt,
+    "2026-12-09T20:04:55.689Z",
+  );
+
+  const restored = validateBackup(JSON.parse(JSON.stringify(merged.ledger)));
+  assert.equal(restored.openFinance?.isMeuPluggy, true);
+  assert.equal(
+    restored.openFinance?.bankUpdatedAt,
+    "2026-12-08T20:06:08.116Z",
+  );
+  assert.equal(
+    restored.openFinance?.nextAutoSyncAt,
+    "2026-12-09T20:04:55.689Z",
+  );
+});
+
+test("pareia transferências próprias, reconcilia PENDING→POSTED e calcula próxima fatura em aberto", () => {
+  const initial = emptyLedger();
+  // Pré-existente no ledger (transferência própria já sincronizada antes + compra pendente de cartão)
+  const preSync = mergePluggySync(
+    initial,
+    {
+      syncedAt: "2026-12-07T15:00:00.000Z",
+      dateFrom: "2026-11-25",
+      dateTo: "2026-12-07",
+      items: [
+        { id: "item-bra", connectorId: 200, connectorName: "MeuPluggy", status: "UPDATED" },
+        { id: "item-nu", connectorId: 200, connectorName: "MeuPluggy", status: "UPDATED" },
+      ],
+      accounts: [
+        {
+          id: "acc-bra",
+          itemId: "item-bra",
+          institution: "Bradesco",
+          name: "Conta Corrente",
+          format: "account",
+          balance: 3500,
+        },
+        {
+          id: "acc-nu",
+          itemId: "item-nu",
+          institution: "Nubank",
+          name: "NuConta",
+          format: "account",
+          balance: 81498,
+        },
+        {
+          id: "acc-nu-card",
+          itemId: "item-nu",
+          institution: "Nubank",
+          name: "gold",
+          format: "card",
+          balance: 853339,
+          bills: [
+            {
+              id: "bill-nu-12",
+              dueDate: "2026-12-08",
+              closingDate: "2026-12-01",
+              totalAmount: 45677,
+              paidAmount: 45677,
+            },
+          ],
+        },
+      ],
+      transactions: [
+        // Transferência própria com diferença de 1 dia (27/11 -> 28/11)
+        tx({
+          id: "bra-out-1",
+          itemId: "item-bra",
+          accountId: "acc-bra",
+          institution: "Bradesco",
+          accountName: "Conta Corrente",
+          format: "account",
+          date: "2026-11-27",
+          description: "PIX ENVIADO - DES Lucas Rosa",
+          amountCents: -583401,
+          type: "DEBIT",
+          status: "POSTED",
+        }),
+        tx({
+          id: "nu-in-1",
+          itemId: "item-nu",
+          accountId: "acc-nu",
+          institution: "Nubank",
+          accountName: "NuConta",
+          format: "account",
+          date: "2026-11-28",
+          description: "Transferência Recebida|LUCAS ROSA",
+          amountCents: 583401,
+          type: "CREDIT",
+          status: "POSTED",
+        }),
+        // Gasto normal (sem par em outra conta)
+        tx({
+          id: "nu-exp-real",
+          itemId: "item-nu",
+          accountId: "acc-nu",
+          institution: "Nubank",
+          accountName: "NuConta",
+          format: "account",
+          date: "2026-12-03",
+          description: "Transferência enviada|Carlos",
+          amountCents: -25000,
+          type: "DEBIT",
+          status: "POSTED",
+        }),
+        // Compra PENDING no cartão
+        tx({
+          id: "card-pend-1",
+          itemId: "item-nu",
+          accountId: "acc-nu-card",
+          institution: "Nubank",
+          accountName: "gold",
+          format: "card",
+          date: "2026-12-06",
+          description: "Mercadolivre",
+          amountCents: 26999,
+          type: "DEBIT",
+          status: "PENDING",
+          installmentNumber: 2,
+          totalInstallments: 10,
+        }),
+      ],
+    },
+    (() => {
+      let s = 0;
+      return () => String(++s);
+    })(),
+  );
+
+  assert.equal(preSync.pairedTransfers, 1);
+  const bNov = balances(preSync.ledger, "2026-12-08", "2026-11");
+  // Pareamento próprio não infla rendas nem gastos de novembro
+  assert.equal(bNov.income, 0);
+  assert.equal(bNov.expense, 0);
+
+  // Simula uma entrada antiga ainda não pareada (transferência manual histórica antes desta regra)
+  const legacyEntryOut = {
+    ...preSync.ledger.entries.find((e) => e.origin?.source === "pluggy" && e.origin.externalId === "nu-exp-real")!,
+    id: "legacy-1",
+    amount: 3500,
+    date: "2026-12-05",
+    description: "Transferência enviada|LUCAS",
+    origin: {
+      source: "pluggy" as const,
+      externalId: "legacy-ext-1",
+      itemId: "item-nu",
+      accountId: "acc-nu",
+      institution: "Nubank",
+      accountName: "NuConta",
+      format: "account" as const,
+    },
+  };
+  const withUnpaired = {
+    ...preSync.ledger,
+    entries: [...preSync.ledger.entries, legacyEntryOut],
+    openFinance: {
+      ...preSync.ledger.openFinance!,
+      seenIds: [...preSync.ledger.openFinance!.seenIds, "legacy-ext-1"],
+    },
+  };
+
+  // Sync 2: chega a outra ponta do PIX + mesma compra de cartão agora POSTED com ID novo + compra pós-fechamento + estorno
+  const secondSync = mergePluggySync(
+    withUnpaired,
+    {
+      syncedAt: "2026-12-08T20:10:00.000Z",
+      dateFrom: "2026-11-25",
+      dateTo: "2026-12-08",
+      items: [
+        { id: "item-bra", connectorId: 200, connectorName: "MeuPluggy", status: "UPDATED" },
+        { id: "item-nu", connectorId: 200, connectorName: "MeuPluggy", status: "UPDATED" },
+      ],
+      accounts: preSync.ledger.openFinance!.accounts,
+      transactions: [
+        // Par de 05/12 chegando no Bradesco
+        tx({
+          id: "legacy-ext-in-2",
+          itemId: "item-bra",
+          accountId: "acc-bra",
+          institution: "Bradesco",
+          accountName: "Conta Corrente",
+          format: "account",
+          date: "2026-12-05",
+          description: "PIX RECEBIDO - REM Lucas",
+          amountCents: 3500,
+          type: "CREDIT",
+          status: "POSTED",
+        }),
+        // Versão POSTED com novo ID da mesma compra PENDING "Mercadolivre (2/10)"
+        tx({
+          id: "card-posted-new-id",
+          itemId: "item-nu",
+          accountId: "acc-nu-card",
+          institution: "Nubank",
+          accountName: "gold",
+          format: "card",
+          date: "2026-12-07",
+          description: "Mercadolivre",
+          amountCents: 26999,
+          type: "DEBIT",
+          status: "POSTED",
+          installmentNumber: 2,
+          totalInstallments: 10,
+        }),
+        // Nova compra pós-fechamento + estorno menor no cartão
+        tx({
+          id: "card-post-close-2",
+          itemId: "item-nu",
+          accountId: "acc-nu-card",
+          institution: "Nubank",
+          accountName: "gold",
+          format: "card",
+          date: "2026-12-04",
+          description: "Farmácia",
+          amountCents: 5000,
+          type: "DEBIT",
+          status: "POSTED",
+        }),
+        tx({
+          id: "card-refund-1",
+          itemId: "item-nu",
+          accountId: "acc-nu-card",
+          institution: "Nubank",
+          accountName: "gold",
+          format: "card",
+          date: "2026-12-05",
+          description: "Estorno Farmácia",
+          amountCents: -1000,
+          type: "CREDIT",
+          status: "POSTED",
+        }),
+      ],
+    },
+    (() => {
+      let s = 10;
+      return () => String(++s);
+    })(),
+  );
+
+  // Mercadolivre não duplicou! Reconciliou pendente -> posted
+  assert.equal(secondSync.reconciledPending, 1);
+  const mlEntries = secondSync.ledger.entries.filter((e) =>
+    e.description.includes("Mercadolivre"),
+  );
+  assert.equal(mlEntries.length, 1);
+  assert.equal(mlEntries[0].origin?.source, "pluggy");
+  if (mlEntries[0].origin?.source === "pluggy") {
+    assert.equal(mlEntries[0].origin.externalId, "card-posted-new-id");
+    assert.equal(mlEntries[0].origin.pending, false);
+  }
+
+  // Novo par de transferência de 05/12 foi detectado em cima da entrada histórica
+  assert.equal(secondSync.pairedTransfers, 1);
+  const bDec = balances(secondSync.ledger, "2026-12-08", "2026-12");
+  // Rendas: 0 (transfer_in de 35,00 não entra como renda);
+  // Gastos: 250,00 (nu-exp-real) + 269,99 (Mercadolivre) + 50,00 (Farmácia) - 10,00 (estorno) = 559,99
+  assert.equal(bDec.income, 0);
+  assert.equal(bDec.expense, 25000 + 26999 + 5000 - 1000);
+
+  // Ciclo aberto do cartão: compras após 01/12 (269,99 + 50,00 - 10,00 = 309,99)
+  const openCycles = summarizeOpenCardCycles(
+    secondSync.ledger.openFinance!.accounts,
+    secondSync.ledger.entries,
+  );
+  assert.equal(openCycles["acc-nu-card"].amount, 30999);
+  assert.equal(openCycles["acc-nu-card"].count, 3);
+  assert.equal(openCycles["acc-nu-card"].sinceDate, "2026-12-01");
+
+  // Chamada isolada em entradas já pareadas retorna 0 novos pares
+  const noop = reconcileOwnAccountTransfers(secondSync.ledger.entries);
+  assert.equal(noop.pairedTransfers, 0);
+
+  // Backup round-trip válido com pending=false
+  const roundTrip = validateBackup(JSON.parse(JSON.stringify(secondSync.ledger)));
+  assert.equal(roundTrip.entries.length, secondSync.ledger.entries.length);
+});
+
+test("categoriza lançamentos Pluggy automaticamente, recategoriza histórico e aplica regra do titular sem contraparte", () => {
+  assert.equal(
+    inferPluggyCategory("iFood Delivery", "card_purchase"),
+    "Alimentação",
+  );
+  assert.equal(
+    inferPluggyCategory("Posto 3 Fazendas", "card_purchase"),
+    "Transporte",
+  );
+  assert.equal(
+    inferPluggyCategory("Dl *Uberrides", "card_purchase"),
+    "Transporte",
+  );
+  assert.equal(
+    inferPluggyCategory("ParkArt", "card_purchase"),
+    "Transporte",
+  );
+  assert.equal(
+    inferPluggyCategory("Shopee*Shpstecnologiae", "card_purchase"),
+    "Compras",
+  );
+  assert.equal(
+    inferPluggyCategory("Mercadolivre*Mercadol (2/10)", "card_purchase"),
+    "Compras",
+  );
+  assert.equal(
+    inferPluggyCategory("Claro Flex*Claro Flex", "card_purchase"),
+    "Assinaturas",
+  );
+  assert.equal(
+    inferPluggyCategory("Uam Ead", "card_purchase"),
+    "Educação",
+  );
+  assert.equal(
+    inferPluggyCategory("VENCIMENTO FUNCIONARIO", "account_income"),
+    "Salário",
+  );
+  assert.equal(
+    inferPluggyCategory("PIX ENVIADO Lucas", "transfer_out"),
+    "Outros",
+  );
+
+  // Histórico antigo ainda em "Outros" + PIX sem contraparte sincronizada
+  const initial = emptyLedger();
+  const legacySeed = {
+    ...initial,
+    openFinance: {
+      lastSyncedAt: "2026-12-08T18:00:00Z",
+      ownerName: "Lucas Rosa da Silva",
+      seenIds: ["ext-food", "ext-own-pix"],
+      accounts: [],
+    },
+    entries: [
+      {
+        id: "e-food",
+        description: "Superdia",
+        amount: 1899,
+        date: "2026-11-11",
+        category: "Outros",
+        type: "expense" as const,
+        status: "done" as const,
+        recurring: false,
+        classification: "card_purchase" as const,
+        origin: {
+          source: "pluggy" as const,
+          externalId: "ext-food",
+          itemId: "item-1",
+          accountId: "acc-1",
+          institution: "Nubank",
+          accountName: "gold",
+          format: "card" as const,
+        },
+      },
+      {
+        id: "e-own",
+        description: "Transferência enviada|LUCAS ROSA DA SILVA",
+        amount: 41036,
+        date: "2026-12-04",
+        category: "Outros",
+        type: "expense" as const,
+        status: "done" as const,
+        recurring: false,
+        classification: "account_expense" as const,
+        origin: {
+          source: "pluggy" as const,
+          externalId: "ext-own-pix",
+          itemId: "item-1",
+          accountId: "acc-2",
+          institution: "Nubank",
+          accountName: "NuConta",
+          format: "account" as const,
+        },
+      },
+    ],
+  };
+
+  const recat = recategorizePluggyEntries(legacySeed.entries);
+  assert.equal(recat.categorizedCount, 1);
+  assert.equal(recat.entries[0].category, "Alimentação");
+
+  const synced = mergePluggySync(
+    legacySeed,
+    {
+      syncedAt: "2026-12-08T22:00:00Z",
+      dateFrom: "2026-12-01",
+      dateTo: "2026-12-08",
+      items: [],
+      accounts: [],
+      transactions: [],
+    },
+    () => "x",
+  );
+  assert.equal(synced.ledger.entries[0].category, "Alimentação");
+  assert.equal(synced.pairedTransfers, 1);
+  assert.equal(synced.ledger.entries[1].classification, "transfer_out");
+  assert.equal(synced.ledger.openFinance?.ownerName, "Lucas Rosa da Silva");
+
+  const bDec = balances(synced.ledger, "2026-12-08", "2026-12");
+  assert.equal(bDec.expense, 0);
+
+  const restored = validateBackup(JSON.parse(JSON.stringify(synced.ledger)));
+  assert.equal(restored.openFinance?.ownerName, "Lucas Rosa da Silva");
 });

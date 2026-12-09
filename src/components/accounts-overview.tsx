@@ -1,11 +1,17 @@
 "use client";
 import { useState, type CSSProperties } from "react";
-import { money, todayISO, type OpenFinanceAccount } from "@/lib/finance";
+import {
+  money,
+  todayISO,
+  type Entry,
+  type OpenFinanceAccount,
+} from "@/lib/finance";
 import {
   formatAccountSubtype,
   formatCardDisplayName,
   formatMaskedNumber,
   institutionTheme,
+  summarizeOpenCardCycles,
   summarizeOpenFinanceOverview,
 } from "@/lib/open-finance";
 
@@ -82,18 +88,26 @@ function ChevronIcon({ open }: { open: boolean }) {
 
 export function AccountsOverview({
   accounts,
+  entries,
   lastSyncedAt,
+  bankUpdatedAt,
   summary,
   month,
   today,
   monthLabel,
+  activeOriginFilter = "",
+  onFilterOrigin,
 }: {
   accounts: OpenFinanceAccount[];
+  entries?: Entry[];
   lastSyncedAt?: string;
+  bankUpdatedAt?: string;
   summary: CashflowSummary;
   month?: string;
   today?: string;
   monthLabel: string;
+  activeOriginFilter?: string;
+  onFilterOrigin?: (originKey: string) => void;
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const resolvedToday = today || todayISO();
@@ -103,11 +117,25 @@ export function AccountsOverview({
     cardSummary,
     cardBills,
     monthBillsTotal,
+    monthBillsRemaining,
     totalCommittedLimit,
     hasAnyRealBill,
     totalAvailableLimit,
     nextDue,
   } = summarizeOpenFinanceOverview(accounts, resolvedMonth, resolvedToday);
+  const openCycles = summarizeOpenCardCycles(
+    cardSummary.cards,
+    entries ?? [],
+  );
+  const resolvedBankUpdatedAt =
+    bankUpdatedAt ??
+    accounts
+      .map((acc) => acc.lastUpdatedAt)
+      .filter(
+        (ts): ts is string =>
+          typeof ts === "string" && Number.isFinite(Date.parse(ts)),
+      )
+      .sort((a, b) => Date.parse(b) - Date.parse(a))[0];
   const net = summary.income - summary.expense;
   const totalBankAccounts = bankSummary.groups.reduce(
     (sum, g) => sum + g.accounts.length,
@@ -133,13 +161,21 @@ export function AccountsOverview({
               <BankIcon />
               <h2>Contas bancárias</h2>
             </div>
-            {lastSyncedAt && (
-              <span className="of-head-pill">
-                Atualizado{" "}
-                {new Date(lastSyncedAt).toLocaleTimeString("pt-BR", {
-                  hour: "2-digit",
-                  minute: "2-digit",
-                })}
+            {(resolvedBankUpdatedAt || lastSyncedAt) && (
+              <span
+                className="of-head-pill"
+                title={
+                  resolvedBankUpdatedAt
+                    ? `Última coleta no banco: ${new Date(resolvedBankUpdatedAt).toLocaleString("pt-BR")}` +
+                      (lastSyncedAt
+                        ? ` · Consulta no app: ${new Date(lastSyncedAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`
+                        : "")
+                    : undefined
+                }
+              >
+                {resolvedBankUpdatedAt
+                  ? `Banco ${new Date(resolvedBankUpdatedAt).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`
+                  : `Atualizado ${new Date(lastSyncedAt!).toLocaleTimeString("pt-BR", { hour: "2-digit", minute: "2-digit" })}`}
               </span>
             )}
           </div>
@@ -270,6 +306,10 @@ export function AccountsOverview({
               <span className={`of-due-pill is-${nextDue.status}`}>
                 {nextDue.badgeLabel}
               </span>
+            ) : cardBills.length > 0 &&
+              monthBillsRemaining === 0 &&
+              monthBillsTotal > 0 ? (
+              <span className="of-due-pill is-paid">Faturas do mês pagas</span>
             ) : (
               cardBills.length > 0 && (
                 <span className="of-head-pill">
@@ -281,10 +321,10 @@ export function AccountsOverview({
           </div>
           <strong
             className={
-              "of-card-hero" + (monthBillsTotal > 0 ? " expense" : "")
+              "of-card-hero" + (monthBillsRemaining > 0 ? " expense" : "")
             }
           >
-            {money(monthBillsTotal)}
+            {money(monthBillsRemaining)}
           </strong>
           {cardSummary.hasLimit && cardSummary.utilizationPct !== null && (
             <div className="of-limit-block">
@@ -410,6 +450,9 @@ export function AccountsOverview({
                 (item.minimumPayment !== undefined &&
                   item.minimumPayment > 0 &&
                   item.remainingToPay > 0);
+              const openCycle = openCycles[card.id];
+              const filterKey = `pluggy:${card.institution}:card`;
+              const isFilteringCard = activeOriginFilter === filterKey;
 
               return (
                 <article
@@ -498,6 +541,22 @@ export function AccountsOverview({
                       )}
                   </div>
 
+                  {openCycle && openCycle.amount > 0 && (
+                    <div className="of-open-cycle">
+                      <div>
+                        <span>Próxima fatura (em aberto)</span>
+                        <small>
+                          {openCycle.count}{" "}
+                          {openCycle.count === 1 ? "lançamento" : "lançamentos"}
+                          {openCycle.sinceDate
+                            ? ` · após ${formatDayMonth(openCycle.sinceDate)}`
+                            : ""}
+                        </small>
+                      </div>
+                      <strong>{money(openCycle.amount)}</strong>
+                    </div>
+                  )}
+
                   {showExtra && (
                     <div className="of-bank-bill-extra">
                       {item.paidAmount > 0 && (
@@ -551,33 +610,51 @@ export function AccountsOverview({
                     </div>
                   )}
 
-                  {pastBills.length > 1 ? (
-                    <details className="of-past-bills">
-                      <summary>
-                        Histórico de faturas ({pastBills.length})
-                      </summary>
-                      <ul>
-                        {pastBills.map((b) => {
-                          const isPaid =
-                            b.totalAmount > 0 &&
-                            (b.paidAmount ?? 0) >= b.totalAmount;
-                          return (
-                            <li key={b.id}>
-                              <span>
-                                Venc. {formatDateShort(b.dueDate)}
-                                {isPaid ? " · Paga" : ""}
-                              </span>
-                              <strong>{money(b.totalAmount)}</strong>
-                            </li>
-                          );
-                        })}
-                      </ul>
-                    </details>
-                  ) : (
-                    <p className="of-past-bills-empty">
-                      Sem histórico anterior retornado pelo banco
-                    </p>
-                  )}
+                  <div className="of-bank-bill-foot">
+                    {pastBills.length > 1 ? (
+                      <details className="of-past-bills">
+                        <summary>
+                          Histórico de faturas ({pastBills.length})
+                        </summary>
+                        <ul>
+                          {pastBills.map((b) => {
+                            const isPaid =
+                              b.totalAmount > 0 &&
+                              (b.paidAmount ?? 0) >= b.totalAmount;
+                            return (
+                              <li key={b.id}>
+                                <span>
+                                  Venc. {formatDateShort(b.dueDate)}
+                                  {isPaid ? " · Paga" : ""}
+                                </span>
+                                <strong>{money(b.totalAmount)}</strong>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </details>
+                    ) : (
+                      <p className="of-past-bills-empty">
+                        Sem histórico anterior retornado pelo banco
+                      </p>
+                    )}
+                    {onFilterOrigin && (
+                      <button
+                        type="button"
+                        className={
+                          "of-card-filter-btn" +
+                          (isFilteringCard ? " is-active" : "")
+                        }
+                        onClick={() =>
+                          onFilterOrigin(isFilteringCard ? "" : filterKey)
+                        }
+                      >
+                        {isFilteringCard
+                          ? "Filtrando este cartão ×"
+                          : "Ver compras no extrato"}
+                      </button>
+                    )}
+                  </div>
                 </article>
               );
             })}
