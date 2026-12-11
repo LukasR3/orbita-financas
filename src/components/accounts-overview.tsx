@@ -122,7 +122,17 @@ export function AccountsOverview({
     hasAnyRealBill,
     totalAvailableLimit,
     nextDue,
-  } = summarizeOpenFinanceOverview(accounts, resolvedMonth, resolvedToday);
+  } = summarizeOpenFinanceOverview(
+    accounts,
+    resolvedMonth,
+    resolvedToday,
+    entries,
+  );
+  const hasOnlyOpenCyclePending =
+    cardBills.some((b) => b.isOpenCycle) &&
+    cardBills.every(
+      (b) => b.isOpenCycle || b.status === "paid" || b.status === "zero",
+    );
   const openCycles = summarizeOpenCardCycles(
     cardSummary.cards,
     entries ?? [],
@@ -300,7 +310,11 @@ export function AccountsOverview({
           <div className="of-card-head">
             <div className="of-card-title">
               <CardIcon />
-              <h2>Cartões · Fatura do mês</h2>
+              <h2>
+                {hasOnlyOpenCyclePending
+                  ? "Cartões · Fatura atual"
+                  : "Cartões · Fatura do mês"}
+              </h2>
             </div>
             {nextDue ? (
               <span className={`of-due-pill is-${nextDue.status}`}>
@@ -446,6 +460,7 @@ export function AccountsOverview({
                       ? "mid"
                       : "low";
               const showExtra =
+                Boolean(item.isOpenCycle) ||
                 item.paidAmount > 0 ||
                 (item.minimumPayment !== undefined &&
                   item.minimumPayment > 0 &&
@@ -484,9 +499,11 @@ export function AccountsOverview({
                   <div className="of-bank-bill-hero-row">
                     <div>
                       <small className="of-bank-bill-label">
-                        {item.hasMonthBill
-                          ? "Fatura do mês"
-                          : "Saldo total (c/ parcelas)"}
+                        {item.isOpenCycle
+                          ? "Fatura atual (aberta)"
+                          : item.hasMonthBill
+                            ? "Fatura do mês"
+                            : "Saldo total (c/ parcelas)"}
                       </small>
                       <strong
                         className={
@@ -541,7 +558,7 @@ export function AccountsOverview({
                       )}
                   </div>
 
-                  {openCycle && openCycle.amount > 0 && (
+                  {!item.isOpenCycle && openCycle && openCycle.amount > 0 && (
                     <div className="of-open-cycle">
                       <div>
                         <span>Próxima fatura (em aberto)</span>
@@ -559,7 +576,30 @@ export function AccountsOverview({
 
                   {showExtra && (
                     <div className="of-bank-bill-extra">
-                      {item.paidAmount > 0 && (
+                      {item.isOpenCycle && (
+                        <span>
+                          {item.openCycleCount ?? 0}{" "}
+                          {(item.openCycleCount ?? 0) === 1
+                            ? "lançamento em aberto"
+                            : "lançamentos em aberto"}
+                        </span>
+                      )}
+                      {item.previousClosedBill && (
+                        <span>
+                          Última fechada
+                          {item.previousClosedBill.dueDate
+                            ? ` (${formatDayMonth(item.previousClosedBill.dueDate)})`
+                            : ""}
+                          :{" "}
+                          <strong>
+                            {money(item.previousClosedBill.totalAmount)}
+                          </strong>
+                          {item.previousClosedBill.status === "paid"
+                            ? " · Paga"
+                            : " · Zerada"}
+                        </span>
+                      )}
+                      {!item.isOpenCycle && item.paidAmount > 0 && (
                         <span>
                           {item.remainingToPay === 0
                             ? "Total pago"

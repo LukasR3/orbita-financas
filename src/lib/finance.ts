@@ -141,6 +141,7 @@ export type Entry = {
   status: "done" | "planned";
   recurring: boolean;
   endDate?: string;
+  benefit?: boolean;
   classification?: Classification;
   invoiceId?: string;
   settlementId?: string;
@@ -316,6 +317,7 @@ export const entryKind = (e: Entry): Classification =>
   e.classification ??
   (e.type === "income" ? "account_income" : "account_expense");
 export function cashEffect(e: Entry) {
+  if (e.benefit) return 0;
   const kind = entryKind(e);
   return ["card_purchase", "card_refund", "card_payment_credit"].includes(kind)
     ? 0
@@ -330,6 +332,7 @@ export function spendingEffect(e: Entry) {
       : 0;
 }
 export function incomeEffect(e: Entry) {
+  if (e.benefit) return 0;
   return entryKind(e) === "account_income" ? e.amount : 0;
 }
 export function invoiceBalance(
@@ -415,7 +418,9 @@ function isEntry(value: unknown): value is Entry {
     ["income", "expense"].includes(e.type) &&
     ["done", "planned"].includes(e.status) &&
     typeof e.recurring === "boolean" &&
-    (e.endDate === undefined || (validDate(e.endDate) && e.endDate >= e.date))
+    (e.endDate === undefined || (validDate(e.endDate) && e.endDate >= e.date)) &&
+    (e.benefit === undefined ||
+      (typeof e.benefit === "boolean" && (!e.benefit || e.type === "income")))
   );
 }
 export function validateBackup(value: unknown): Ledger {
@@ -553,6 +558,11 @@ function withEndDate(entry: Entry, endDate?: string): Entry {
   delete rest.endDate;
   return endDate ? { ...rest, endDate } : rest;
 }
+function withBenefit(entry: Entry, benefit?: boolean): Entry {
+  const rest = { ...entry };
+  delete rest.benefit;
+  return benefit && rest.type === "income" ? { ...rest, benefit: true } : rest;
+}
 export function saveRecurringFromMonth(
   data: Ledger,
   occurrence: Occurrence,
@@ -562,6 +572,7 @@ export function saveRecurringFromMonth(
     type: Entry["type"];
     category: string;
     endDate?: string;
+    benefit?: boolean;
   },
   newId?: string,
 ): Ledger {
@@ -597,16 +608,19 @@ export function saveRecurringFromMonth(
       ...data,
       entries: data.entries.map((e) =>
         e.id === source.id
-          ? withEndDate(
-              {
-                ...e,
-                description: updated.description,
-                amount: updated.amount,
-                type: updated.type,
-                category: updated.category,
-                recurring: true,
-              },
-              updated.endDate,
+          ? withBenefit(
+              withEndDate(
+                {
+                  ...e,
+                  description: updated.description,
+                  amount: updated.amount,
+                  type: updated.type,
+                  category: updated.category,
+                  recurring: true,
+                },
+                updated.endDate,
+              ),
+              updated.benefit,
             )
           : e,
       ),
@@ -623,18 +637,21 @@ export function saveRecurringFromMonth(
     throw new Error(
       "A data final deve ser igual ou posterior ao mês selecionado.",
     );
-  const nextSeries = withEndDate(
-    {
-      id: newId ?? crypto.randomUUID(),
-      description: updated.description,
-      amount: updated.amount,
-      date: nextDate,
-      category: updated.category,
-      type: updated.type,
-      status: "planned",
-      recurring: true,
-    },
-    updated.endDate,
+  const nextSeries = withBenefit(
+    withEndDate(
+      {
+        id: newId ?? crypto.randomUUID(),
+        description: updated.description,
+        amount: updated.amount,
+        date: nextDate,
+        category: updated.category,
+        type: updated.type,
+        status: "planned",
+        recurring: true,
+      },
+      updated.endDate,
+    ),
+    updated.benefit,
   );
   const next: Ledger = {
     ...data,

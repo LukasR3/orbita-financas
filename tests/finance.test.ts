@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   balances,
+  cashEffect,
   categoryOptions,
   cents,
   deleteCategory,
@@ -9,6 +10,7 @@ import {
   editCategory,
   emptyLedger,
   endRecurringFromMonth,
+  incomeEffect,
   installmentInfo,
   monthEnd,
   monthsBetween,
@@ -431,6 +433,107 @@ test("endRecurringFromMonth encerra a partir do meio ou exclui se for mês inici
   const deletedAll = endRecurringFromMonth(d, jan);
   assert.equal(deletedAll.entries.length, 0);
   assert.deepEqual(deletedAll.overrides, {});
+});
+
+test("benefício restrito (VA/VR) fica fora do caixa livre e sobrevive à edição da série", () => {
+  const salary = entry({
+    id: "sal",
+    type: "income",
+    category: "Salário",
+    description: "Salário",
+    amount: 523000,
+    date: "2026-01-01",
+    status: "planned",
+    recurring: true,
+  });
+  const alelo = entry({
+    id: "alelo",
+    type: "income",
+    category: "Alimentação",
+    description: "Alelo",
+    amount: 219416,
+    date: "2026-01-01",
+    status: "planned",
+    recurring: true,
+    benefit: true,
+  });
+  const rent = entry({
+    id: "rent",
+    type: "expense",
+    category: "Moradia",
+    description: "Aluguel",
+    amount: 212726,
+    date: "2026-01-01",
+    status: "planned",
+    recurring: true,
+  });
+
+  assert.equal(cashEffect(alelo), 0);
+  assert.equal(incomeEffect(alelo), 0);
+  assert.equal(cashEffect(salary), 523000);
+  assert.equal(incomeEffect(salary), 523000);
+
+  const ledger = validateBackup({
+    ...emptyLedger(),
+    entries: [salary, alelo, rent],
+  });
+  const janSummary = balances(ledger, "2026-01-15", "2026-01");
+  assert.equal(janSummary.plannedIncome, 523000);
+  assert.equal(janSummary.plannedExpense, 212726);
+  assert.equal(janSummary.projected, 523000 - 212726);
+
+  // Move para renda livre no mês inicial e depois divide em março mantendo benefício
+  const janAlelo = occurrences(ledger, "2026-01-31").find(
+    (o) => o.sourceId === "alelo",
+  )!;
+  const asCash = saveRecurringFromMonth(ledger, janAlelo, {
+    description: "Alelo",
+    amount: 219416,
+    type: "income",
+    category: "Alimentação",
+    benefit: false,
+  });
+  assert.equal(asCash.entries.find((e) => e.id === "alelo")?.benefit, undefined);
+  assert.equal(
+    balances(asCash, "2026-01-15", "2026-01").plannedIncome,
+    523000 + 219416,
+  );
+
+  const marAlelo = occurrences(asCash, "2026-03-31").find(
+    (o) => o.sourceId === "alelo" && o.date.startsWith("2026-03"),
+  )!;
+  const splitBack = saveRecurringFromMonth(
+    asCash,
+    marAlelo,
+    {
+      description: "Alelo",
+      amount: 220000,
+      type: "income",
+      category: "Alimentação",
+      benefit: true,
+    },
+    "alelo-benefit",
+  );
+  assert.equal(splitBack.entries.find((e) => e.id === "alelo")?.endDate, "2026-02-28");
+  assert.equal(splitBack.entries.find((e) => e.id === "alelo-benefit")?.benefit, true);
+  assert.equal(
+    balances(splitBack, "2026-03-15", "2026-03").plannedIncome,
+    523000,
+  );
+
+  // Despesa marcada como benefício é rejeitada na validação
+  assert.throws(() =>
+    validateBackup({
+      ...emptyLedger(),
+      entries: [
+        entry({
+          id: "invalid-benefit",
+          type: "expense",
+          benefit: true,
+        }),
+      ],
+    }),
+  );
 });
 
 

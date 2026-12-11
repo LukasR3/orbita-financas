@@ -100,7 +100,12 @@ export function OpenFinancePanel({
   const nextAutoSyncAt = data.openFinance?.nextAutoSyncAt;
   const isMeuPluggy = Boolean(data.openFinance?.isMeuPluggy);
   const resolvedMonth = month ?? today.slice(0, 7);
-  const overview = summarizeOpenFinanceOverview(accounts, resolvedMonth, today);
+  const overview = summarizeOpenFinanceOverview(
+    accounts,
+    resolvedMonth,
+    today,
+    data.entries,
+  );
   const {
     bankSummary,
     cardSummary,
@@ -365,9 +370,11 @@ export function OpenFinancePanel({
                           <div className="of-bill-amounts">
                             <div>
                               <small>
-                                {item.hasMonthBill
-                                  ? "Fatura do mês"
-                                  : "Saldo total (c/ parcelas)"}
+                                {item.isOpenCycle
+                                  ? "Fatura atual (aberta)"
+                                  : item.hasMonthBill
+                                    ? "Fatura do mês"
+                                    : "Saldo total (c/ parcelas)"}
                               </small>
                               <strong
                                 className={
@@ -420,6 +427,22 @@ export function OpenFinancePanel({
                                   <strong>{money(item.minimumPayment)}</strong>
                                 </div>
                               )}
+                            {item.previousClosedBill && (
+                              <div>
+                                <small>
+                                  Última fechada
+                                  {item.previousClosedBill.dueDate
+                                    ? ` (${item.previousClosedBill.dueDate.slice(8, 10)}/${item.previousClosedBill.dueDate.slice(5, 7)})`
+                                    : ""}
+                                </small>
+                                <strong>
+                                  {money(item.previousClosedBill.totalAmount)}
+                                  {item.previousClosedBill.status === "paid"
+                                    ? " · Paga"
+                                    : ""}
+                                </strong>
+                              </div>
+                            )}
                           </div>
 
                           {card.creditLimit !== undefined &&

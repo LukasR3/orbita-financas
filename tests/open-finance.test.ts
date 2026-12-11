@@ -1149,3 +1149,152 @@ test("categoriza lançamentos Pluggy automaticamente, recategoriza histórico e 
   const restored = validateBackup(JSON.parse(JSON.stringify(synced.ledger)));
   assert.equal(restored.openFinance?.ownerName, "Lucas Rosa da Silva");
 });
+
+test("promove fatura atual em aberto quando a fechada do mês já foi paga ou zerada", () => {
+  const accounts: OpenFinanceAccount[] = [
+    {
+      id: "chk-nu",
+      itemId: "item-nu",
+      institution: "Nubank",
+      name: "NuConta",
+      format: "account",
+      balance: 3821,
+    },
+    {
+      id: "card-nu",
+      itemId: "item-nu",
+      institution: "Nubank",
+      name: "gold",
+      format: "card",
+      balance: 853339,
+      creditLimit: 900000,
+      availableCreditLimit: 46661,
+      balanceDueDate: "2026-12-08",
+      bills: [
+        {
+          id: "bill-nu-12",
+          dueDate: "2026-12-08",
+          closingDate: "2026-12-01",
+          totalAmount: 45677,
+          paidAmount: 45677,
+        },
+        {
+          id: "bill-nu-11",
+          dueDate: "2026-11-09",
+          closingDate: "2026-11-01",
+          totalAmount: 258623,
+          paidAmount: 258623,
+        },
+      ],
+    },
+    {
+      id: "card-bra",
+      itemId: "item-bra",
+      institution: "Bradesco",
+      name: "ELO GRAFITE PRIME",
+      format: "card",
+      balance: 242226,
+      creditLimit: 550000,
+      availableCreditLimit: 307774,
+      balanceDueDate: "2026-12-10",
+      bills: [
+        {
+          id: "bill-bra-12",
+          dueDate: "2026-12-10",
+          closingDate: "2026-11-25",
+          totalAmount: 0,
+        },
+      ],
+    },
+  ];
+
+  const entries = [
+    // Nubank PENDING do ciclo aberto somando R$ 1.287,02
+    ...[36998, 15600, 30239, 16867, 1999, 26999].map((amount, idx) => ({
+      id: `nu-p-${idx}`,
+      description: `Compra Nu ${idx + 1}`,
+      amount,
+      date: "2026-12-06",
+      category: "Compras",
+      type: "expense" as const,
+      status: "done" as const,
+      recurring: false,
+      classification: "card_purchase" as const,
+      origin: {
+        source: "pluggy" as const,
+        externalId: `ext-nu-p-${idx}`,
+        itemId: "item-nu",
+        accountId: "card-nu",
+        institution: "Nubank",
+        accountName: "gold",
+        format: "card" as const,
+        pending: true,
+      },
+    })),
+    // Bradesco PENDING do ciclo aberto somando R$ 417,78
+    {
+      id: "bra-p-1",
+      description: "REEBOK",
+      amount: 41778,
+      date: "2026-12-07",
+      category: "Compras",
+      type: "expense" as const,
+      status: "done" as const,
+      recurring: false,
+      classification: "card_purchase" as const,
+      origin: {
+        source: "pluggy" as const,
+        externalId: "ext-bra-p-1",
+        itemId: "item-bra",
+        accountId: "card-bra",
+        institution: "Bradesco",
+        accountName: "ELO GRAFITE PRIME",
+        format: "card" as const,
+        pending: true,
+      },
+    },
+  ];
+
+  const ov = summarizeOpenFinanceOverview(
+    accounts,
+    "2026-12",
+    "2026-12-10",
+    entries,
+  );
+
+  assert.equal(ov.cardBills.length, 2);
+  assert.equal(ov.cardBills[0].card.institution, "Nubank");
+  assert.equal(ov.cardBills[0].status, "open_cycle");
+  assert.equal(ov.cardBills[0].isOpenCycle, true);
+  assert.equal(ov.cardBills[0].billAmount, 128702);
+  assert.equal(ov.cardBills[0].openCycleCount, 6);
+  assert.equal(ov.cardBills[0].dueDate, "2027-01-08");
+  assert.equal(ov.cardBills[0].closingDate, "2027-01-01");
+  assert.equal(ov.cardBills[0].badgeLabel, "Fatura aberta · 08/01");
+  assert.equal(ov.cardBills[0].previousClosedBill?.status, "paid");
+  assert.equal(ov.cardBills[0].previousClosedBill?.totalAmount, 45677);
+
+  assert.equal(ov.cardBills[1].card.institution, "Bradesco");
+  assert.equal(ov.cardBills[1].status, "open_cycle");
+  assert.equal(ov.cardBills[1].isOpenCycle, true);
+  assert.equal(ov.cardBills[1].billAmount, 41778);
+  assert.equal(ov.cardBills[1].dueDate, "2027-01-10");
+  assert.equal(ov.cardBills[1].closingDate, "2026-12-25");
+  assert.equal(ov.cardBills[1].badgeLabel, "Fatura aberta · 10/01");
+  assert.equal(ov.cardBills[1].previousClosedBill?.status, "zero");
+
+  assert.equal(ov.monthBillsRemaining, 128702 + 41778);
+  assert.equal(ov.nextDue?.card.institution, "Nubank");
+
+  // Em mês histórico passado (nov/2026), mantém a fatura fechada paga sem promover ciclo aberto
+  const ovNov = summarizeOpenFinanceOverview(
+    accounts,
+    "2026-11",
+    "2026-12-10",
+    entries,
+  );
+  const nuNov = ovNov.cardBills.find((b) => b.card.institution === "Nubank")!;
+  assert.equal(nuNov.status, "paid");
+  assert.equal(nuNov.isOpenCycle, undefined);
+  assert.equal(nuNov.billAmount, 258623);
+});

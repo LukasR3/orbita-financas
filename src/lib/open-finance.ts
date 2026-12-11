@@ -231,6 +231,7 @@ export type CardBillStatus =
   | "overdue"
   | "due_soon"
   | "upcoming"
+  | "open_cycle"
   | "open";
 
 export type CardBillSummary = {
@@ -238,6 +239,14 @@ export type CardBillSummary = {
   dueDate?: string;
   closingDate?: string;
   hasMonthBill: boolean;
+  isOpenCycle?: boolean;
+  openCycleCount?: number;
+  previousClosedBill?: {
+    dueDate?: string;
+    totalAmount: number;
+    paidAmount: number;
+    status: "paid" | "zero";
+  };
   billAmount: number;
   committedBalance: number;
   futureInstallmentsBalance: number;
@@ -258,6 +267,36 @@ export function daysBetweenISO(fromISO: string, toISO: string): number {
   return Math.round((toMs - fromMs) / 86_400_000);
 }
 
+function shiftMonthDate(isoDate: string, monthsDelta: number): string {
+  const year = Number(isoDate.slice(0, 4));
+  const monthIdx = Number(isoDate.slice(5, 7)) - 1 + monthsDelta;
+  const day = Number(isoDate.slice(8, 10));
+  const firstOfTarget = new Date(Date.UTC(year, monthIdx, 1, 12, 0, 0));
+  const lastDayOfTarget = new Date(
+    Date.UTC(
+      firstOfTarget.getUTCFullYear(),
+      firstOfTarget.getUTCMonth() + 1,
+      0,
+      12,
+      0,
+      0,
+    ),
+  ).getUTCDate();
+  const clampedDay = Math.min(day, lastDayOfTarget);
+  return new Date(
+    Date.UTC(
+      firstOfTarget.getUTCFullYear(),
+      firstOfTarget.getUTCMonth(),
+      clampedDay,
+      12,
+      0,
+      0,
+    ),
+  )
+    .toISOString()
+    .slice(0, 10);
+}
+
 export function formatDueBadge(
   dueDate: string | undefined,
   dueInDays: number | null,
@@ -269,6 +308,8 @@ export function formatDueBadge(
       return ddmm ? `Fatura paga · ${ddmm}` : "Fatura paga";
     case "zero":
       return ddmm ? `Fatura zerada · ${ddmm}` : "Fatura zerada";
+    case "open_cycle":
+      return ddmm ? `Fatura aberta · ${ddmm}` : "Fatura aberta";
     case "overdue":
       return ddmm ? `Vencida · ${ddmm}` : "Fatura vencida";
     case "due_soon": {
@@ -295,6 +336,7 @@ export function summarizeCardBillForMonth(
   card: OpenFinanceAccount,
   month: string,
   today: string,
+  openCycle?: { amount: number; count: number; sinceDate?: string },
 ): CardBillSummary {
   const bills = card.bills ?? [];
   const monthBill = bills.find((b) => b.dueDate.startsWith(month));
@@ -347,6 +389,48 @@ export function summarizeCardBillForMonth(
       ? Math.round((card.balance / card.creditLimit) * 100)
       : null;
 
+  const isCurrentOrFutureMonth = month >= today.slice(0, 7);
+  if (
+    isCurrentOrFutureMonth &&
+    (status === "paid" || status === "zero") &&
+    openCycle &&
+    openCycle.amount > 0
+  ) {
+    const nextDueDate = dueDate ? shiftMonthDate(dueDate, 1) : undefined;
+    const nextClosingDate = closingDate
+      ? shiftMonthDate(closingDate, 1)
+      : undefined;
+    const nextDueInDays = nextDueDate
+      ? daysBetweenISO(today, nextDueDate)
+      : null;
+    return {
+      card,
+      dueDate: nextDueDate,
+      closingDate: nextClosingDate,
+      hasMonthBill: true,
+      isOpenCycle: true,
+      openCycleCount: openCycle.count,
+      previousClosedBill: {
+        dueDate,
+        totalAmount: billAmount,
+        paidAmount,
+        status,
+      },
+      billAmount: openCycle.amount,
+      committedBalance,
+      futureInstallmentsBalance: Math.max(0, card.balance - openCycle.amount),
+      paidAmount: 0,
+      remainingToPay: openCycle.amount,
+      minimumPayment: undefined,
+      availableLimit,
+      utilizationPct,
+      dueInDays: nextDueInDays,
+      status: "open_cycle",
+      badgeLabel: formatDueBadge(nextDueDate, nextDueInDays, "open_cycle"),
+      billsCount: bills.length,
+    };
+  }
+
   return {
     card,
     dueDate,
@@ -368,8 +452,9 @@ export function summarizeCardBillForMonth(
 }
 
 function billSortRank(status: CardBillStatus): number {
-  if (status === "paid") return 2;
-  if (status === "zero") return 1;
+  if (status === "paid") return 3;
+  if (status === "zero") return 2;
+  if (status === "open_cycle") return 1;
   return 0;
 }
 
@@ -377,6 +462,7 @@ export function summarizeOpenFinanceOverview(
   accounts: OpenFinanceAccount[],
   month: string,
   today: string,
+  entries?: Entry[],
 ): {
   bankSummary: ReturnType<typeof groupBankAccounts>;
   cardSummary: ReturnType<typeof summarizeCreditCards>;
@@ -391,8 +477,13 @@ export function summarizeOpenFinanceOverview(
 } {
   const bankSummary = groupBankAccounts(accounts);
   const cardSummary = summarizeCreditCards(accounts);
+  const openCycles = entries
+    ? summarizeOpenCardCycles(cardSummary.cards, entries)
+    : undefined;
   const cardBills = cardSummary.cards
-    .map((card) => summarizeCardBillForMonth(card, month, today))
+    .map((card) =>
+      summarizeCardBillForMonth(card, month, today, openCycles?.[card.id]),
+    )
     .sort((a, b) => {
       const rankDiff = billSortRank(a.status) - billSortRank(b.status);
       if (rankDiff !== 0) return rankDiff;

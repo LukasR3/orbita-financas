@@ -351,6 +351,58 @@ test("fixos simples, pontuais separados, persistência e recorrência", async ({
     page.getByRole("button", { name: "Editar Internet", exact: true }),
   ).toBeVisible();
   await page.getByRole("button", { name: "Mês anterior", exact: true }).click();
+  // Separação de benefícios restritos (VA/VR) fora da sobra mensal em dinheiro
+  await page
+    .getByRole("button", { name: "Adicionar benefício mensal", exact: true })
+    .click();
+  dialog = page.getByRole("dialog", { name: "Novo benefício mensal" });
+  await expect(
+    dialog.getByRole("checkbox", { name: /Benefício restrito/ }),
+  ).toBeChecked();
+  await dialog.getByLabel("Valor (R$)", { exact: true }).fill("2194,16");
+  await dialog.getByLabel("Descrição", { exact: true }).fill("Alelo");
+  await dialog
+    .getByRole("button", { name: "Salvar benefício mensal", exact: true })
+    .click();
+  await expect(dialog).not.toBeVisible();
+  await expect(page.locator(".fixed-totals")).toContainText(
+    "+ R$ 2.194,16 em benefícios (VA/VR)",
+  );
+  await expect(page.locator(".fixed-totals article").first()).toContainText(
+    "5.700,00",
+  );
+  await expect(page.locator(".fixed-remainder strong")).toContainText(
+    "3.760,10",
+  );
+  await expect(page.locator(".benefits-card")).toContainText("2.194,16");
+  await expandFixedList(page, "Benefícios (VA/VR)");
+  await page
+    .getByRole("button", { name: "Mover Alelo para renda livre", exact: true })
+    .click();
+  await expect(page.locator(".fixed-remainder strong")).toContainText(
+    "5.954,26",
+  );
+  await expandFixedList(page, "Entradas mensais");
+  await page
+    .getByRole("button", { name: "Mover Alelo para benefícios", exact: true })
+    .click();
+  await expect(page.locator(".fixed-remainder strong")).toContainText(
+    "3.760,10",
+  );
+  await page.reload();
+  await period(page, "2026-01");
+  await expect(page.locator(".fixed-totals")).toContainText(
+    "+ R$ 2.194,16 em benefícios (VA/VR)",
+  );
+  await expect(page.locator(".fixed-remainder strong")).toContainText(
+    "3.760,10",
+  );
+  await expandFixedList(page, "Benefícios (VA/VR)");
+  await expect(page.locator(".benefits-card")).toContainText("Alelo");
+  await page.screenshot({
+    path: testInfo.outputPath("desktop-benefits.png"),
+    fullPage: true,
+  });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(page.locator(".fixed-totals")).toBeVisible();
   expect(
@@ -736,6 +788,19 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
             totalInstallments: 10,
           },
           {
+            id: "tx-bra-pending-open",
+            itemId: "item-bra",
+            accountId: "acc-bra-card",
+            institution: "Bradesco",
+            accountName: "ELO GRAFITE PRIME",
+            format: "card",
+            date: `${month}-07`,
+            description: "ParkArt",
+            amountCents: 1000,
+            type: "DEBIT",
+            status: "PENDING",
+          },
+          {
             id: "tx-bra-own-out",
             itemId: "item-bra",
             accountId: "acc-bra-chk",
@@ -776,13 +841,13 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
   await expect(accountsOverview.locator(".of-card .balance-number").first()).toContainText(
     "1.535,00",
   );
-  await expect(accountsOverview.locator(".of-card-hero")).toContainText("456,77");
+  await expect(accountsOverview.locator(".of-card-hero")).toContainText("466,77");
   await expect(accountsOverview.locator(".of-card-hero")).not.toContainText("11.087,90");
   await expect(accountsOverview).toContainText("2 contas");
   await expect(accountsOverview).toContainText("76% comprometido");
   await expect(accountsOverview).toContainText("11.087,90");
   await expect(accountsOverview).toContainText("Vence em 3d");
-  await expect(accountsOverview).toContainText("Fatura zerada");
+  await expect(accountsOverview).toContainText("Fatura aberta");
   await expect(accountsOverview).toContainText("Total c/ parcelas:");
 
   // Seção individual de Faturas por banco logo abaixo do resumo
@@ -808,15 +873,17 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
   const braBillCard = bankBillCards.nth(1);
   await expect(braBillCard).toContainText("Bradesco");
   await expect(braBillCard).toContainText("Elo Grafite Prime");
-  await expect(braBillCard).toContainText("0,00");
+  await expect(braBillCard).toContainText("Fatura atual (aberta)");
+  await expect(braBillCard).toContainText("10,00");
   await expect(braBillCard).toContainText("2.097,74");
-  await expect(braBillCard).toContainText("Fatura zerada");
+  await expect(braBillCard).toContainText("Fatura aberta");
+  await expect(braBillCard).toContainText("Última fechada");
   await expect(braBillCard).toContainText("42% do limite comprometido");
 
   // Pareamento automático de transferência própria não infla Entradas/Gastos em Pontuais
   const cashflowStrip = accountsOverview.locator(".of-cashflow-strip");
   await expect(cashflowStrip.locator("article").nth(0)).toContainText("1.200,00");
-  await expect(cashflowStrip.locator("article").nth(1)).toContainText("519,99");
+  await expect(cashflowStrip.locator("article").nth(1)).toContainText("529,99");
 
   // Expande Bradesco para ver os subtipos das contas
   await accountsOverview.getByRole("button", { name: /Bradesco/ }).click();
@@ -886,9 +953,9 @@ test("sincronização manual via Open Finance importa Bradesco e Nubank em Pontu
   await expect(dialog.locator(".of-freshness-note a[href='https://meu.pluggy.ai']")).toBeVisible();
   await expect(dialog.locator(".of-modal-kpis")).toContainText("Em conta");
   await expect(dialog.locator(".of-modal-kpis")).toContainText("Faturas do mês");
-  await expect(dialog.locator(".of-modal-kpis")).toContainText("456,77");
+  await expect(dialog.locator(".of-modal-kpis")).toContainText("466,77");
   await expect(dialog.locator(".of-modal-kpis")).toContainText("Saldo após faturas");
-  await expect(dialog.locator(".of-modal-kpis")).toContainText("1.078,23");
+  await expect(dialog.locator(".of-modal-kpis")).toContainText("1.068,23");
   await expect(dialog).toContainText("Faturas e cartões");
   await expect(dialog).toContainText("Comprometido (c/ parcelas)");
   await expect(dialog).toContainText("8.990,16");

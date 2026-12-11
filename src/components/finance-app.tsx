@@ -166,6 +166,7 @@ export default function FinanceApp() {
     [editing, setEditing] = useState<Occurrence | null>(null);
   const [fixedFormType, setFixedFormType] =
       useState<Entry["type"]>("expense"),
+    [fixedBenefit, setFixedBenefit] = useState(false),
     [editScope, setEditScope] = useState<EditScope>("following"),
     [durationMode, setDurationMode] = useState<DurationMode>("continuous"),
     [installmentCount, setInstallmentCount] = useState("12"),
@@ -180,7 +181,8 @@ export default function FinanceApp() {
     [expandedFixedLists, setExpandedFixedLists] = useState<{
       income: boolean;
       expense: boolean;
-    }>({ income: false, expense: false });
+      benefits: boolean;
+    }>({ income: false, expense: false, benefits: false });
   const [ofStatus, setOfStatus] = useState<PluggyStatusResponse | null>(null),
     [ofStatusError, setOfStatusError] = useState(""),
     [ofSyncing, setOfSyncing] = useState(false),
@@ -339,10 +341,12 @@ export default function FinanceApp() {
       let dateFrom =
         v.data.openFinance?.syncFrom ?? statusRes.defaultSyncFrom ?? now;
       if (lastSynced) {
-        const sevenDaysAgo = new Date(Date.parse(lastSynced) - 7 * 86_400_000)
+        const cycleLookback = new Date(
+          Date.parse(lastSynced) - 35 * 86_400_000,
+        )
           .toISOString()
           .slice(0, 10);
-        if (sevenDaysAgo > dateFrom) dateFrom = sevenDaysAgo;
+        if (cycleLookback > dateFrom) dateFrom = cycleLookback;
       }
       void runOpenFinanceSync({ dateFrom, manual: false });
     }
@@ -539,11 +543,13 @@ export default function FinanceApp() {
   function openFixedModal(
     item: Occurrence | null,
     initialType: Entry["type"] = "expense",
+    initialBenefit = false,
   ) {
     if (!data) return;
     setError("");
     setEditing(item);
     setFixedFormType(item?.type ?? initialType);
+    setFixedBenefit(item ? Boolean(item.benefit) : initialBenefit);
     setEditScope("following");
     const source = item
       ? data.entries.find((e) => e.id === item.sourceId)
@@ -643,6 +649,7 @@ export default function FinanceApp() {
             resolvedEndDate = monthEnd(endMonth);
           }
         }
+        const isBenefit = entryType === "income" && fixedBenefit;
         if (editing && editScope === "following") {
           const next = saveRecurringFromMonth(data, editing, {
             description,
@@ -650,6 +657,7 @@ export default function FinanceApp() {
             type: entryType,
             category,
             endDate: resolvedEndDate,
+            benefit: isBenefit,
           });
           if (
             await persist(
@@ -672,6 +680,7 @@ export default function FinanceApp() {
             status: editing.status,
             category,
             recurring: false,
+            ...(isBenefit ? { benefit: true } : {}),
           };
           if (
             await persist(
@@ -693,13 +702,16 @@ export default function FinanceApp() {
           status: "planned",
           category,
           recurring: true,
+          ...(isBenefit ? { benefit: true } : {}),
           ...(resolvedEndDate ? { endDate: resolvedEndDate } : {}),
         };
         if (
           await persist(
             { ...data, entries: [...data.entries, entry] },
             entryType === "income"
-              ? "Entrada mensal salva."
+              ? isBenefit
+                ? "Benefício mensal salvo (fora da sobra em dinheiro)."
+                : "Entrada mensal salva."
               : "Despesa mensal salva.",
           )
         ) {
@@ -818,12 +830,54 @@ export default function FinanceApp() {
         !e.key.includes("@") &&
         !["card_payment", "card_payment_credit"].includes(entryKind(e)),
     );
-  const fixedIncome = fixed
-      .filter((e) => e.type === "income")
-      .reduce((a, e) => a + e.amount, 0),
+  const fixedCashIncomeItems = fixed.filter(
+      (e) => e.type === "income" && !e.benefit,
+    ),
+    fixedBenefitItems = fixed
+      .filter((e) => e.type === "income" && Boolean(e.benefit))
+      .sort(
+        (a, b) =>
+          b.amount - a.amount ||
+          a.description.localeCompare(b.description, "pt-BR"),
+      ),
+    fixedCashEntries = fixed.filter((e) => !e.benefit);
+  const fixedIncome = fixedCashIncomeItems.reduce((a, e) => a + e.amount, 0),
+    fixedBenefits = fixedBenefitItems.reduce((a, e) => a + e.amount, 0),
     fixedExpense = fixed
       .filter((e) => e.type === "expense")
       .reduce((a, e) => a + e.amount, 0);
+  async function toggleFixedBenefit(item: Occurrence, nextBenefit: boolean) {
+    if (!data) return;
+    const source = data.entries.find((e) => e.id === item.sourceId);
+    const next = source?.recurring
+      ? saveRecurringFromMonth(data, item, {
+          description: item.description,
+          amount: item.amount,
+          type: "income",
+          category: item.category,
+          endDate: source.endDate,
+          benefit: nextBenefit,
+        })
+      : saveOccurrence(data, item, {
+          ...item,
+          type: "income",
+          recurring: false,
+          ...(nextBenefit ? { benefit: true } : {}),
+        });
+    if (!nextBenefit && !source?.recurring) {
+      const target = next.overrides[item.key];
+      if (target) delete target.benefit;
+    }
+    const ok = await persist(
+      next,
+      nextBenefit
+        ? `${item.description} movido para Benefícios (VA/VR), fora da sobra em dinheiro.`
+        : `${item.description} movido para Entradas mensais.`,
+    );
+    if (ok && nextBenefit) {
+      setExpandedFixedLists((prev) => ({ ...prev, benefits: true }));
+    }
+  }
   const scopedData: Ledger = {
     ...data,
     entries: data.entries.filter((e) =>
@@ -1145,7 +1199,11 @@ export default function FinanceApp() {
                     <article>
                       <span>Entradas mensais</span>
                       <strong className="income">{money(fixedIncome)}</strong>
-                      <small>Salário, benefícios e rendimentos</small>
+                      <small>
+                        {fixedBenefits > 0
+                          ? `+ ${money(fixedBenefits)} em benefícios (VA/VR)`
+                          : "Salário e rendimentos livres"}
+                      </small>
                     </article>
                     <article>
                       <span>Despesas mensais</span>
@@ -1175,7 +1233,11 @@ export default function FinanceApp() {
                       >
                         {money(fixedRemainder)}
                       </strong>
-                      <small>Entradas menos despesas deste mês</small>
+                      <small>
+                        {fixedBenefits > 0
+                          ? "Dinheiro livre · benefícios (VA/VR) à parte"
+                          : "Entradas menos despesas deste mês"}
+                      </small>
                     </article>
                   </div>
                   <div className="commitment-panel">
@@ -1217,7 +1279,11 @@ export default function FinanceApp() {
                   <div className="fixed-lists">
                     {(["income", "expense"] as const).map((kind) => {
                       const items = fixed
-                        .filter((e) => e.type === kind)
+                        .filter((e) =>
+                          kind === "income"
+                            ? e.type === "income" && !e.benefit
+                            : e.type === "expense",
+                        )
                         .sort(
                           (a, b) =>
                             b.amount - a.amount ||
@@ -1336,6 +1402,25 @@ export default function FinanceApp() {
                                           {money(item.amount)}
                                         </strong>
                                         <div className="row-actions">
+                                          {kind === "income" && (
+                                            <button
+                                              type="button"
+                                              className="row-action-benefit"
+                                              aria-label={
+                                                "Mover " +
+                                                item.description +
+                                                " para benefícios"
+                                              }
+                                              onClick={() =>
+                                                void toggleFixedBenefit(
+                                                  item,
+                                                  true,
+                                                )
+                                              }
+                                            >
+                                              Benefício
+                                            </button>
+                                          )}
                                           <button
                                             aria-label={
                                               "Editar " + item.description
@@ -1374,6 +1459,147 @@ export default function FinanceApp() {
                       );
                     })}
                   </div>
+                  <section
+                    className={
+                      "fixed-list benefits-card" +
+                      (expandedFixedLists.benefits ? "" : " is-collapsed")
+                    }
+                    aria-label="Benefícios (VA/VR)"
+                  >
+                    <div className="section-heading">
+                      <button
+                        type="button"
+                        className="fixed-list-toggle"
+                        aria-expanded={expandedFixedLists.benefits}
+                        aria-label={`${expandedFixedLists.benefits ? "Recolher" : "Expandir"} Benefícios (VA/VR)`}
+                        onClick={() =>
+                          setExpandedFixedLists((prev) => ({
+                            ...prev,
+                            benefits: !prev.benefits,
+                          }))
+                        }
+                      >
+                        <span
+                          className={
+                            "fixed-list-chevron" +
+                            (expandedFixedLists.benefits ? " is-open" : "")
+                          }
+                          aria-hidden="true"
+                        >
+                          <Icon name="chevron" />
+                        </span>
+                        <h2>Benefícios (VA/VR)</h2>
+                        <span className="count">{fixedBenefitItems.length}</span>
+                        <span className="benefit-scope-pill">
+                          Fora da sobra
+                        </span>
+                        {!expandedFixedLists.benefits && fixedBenefits > 0 && (
+                          <span className="fixed-list-subtotal benefit-amount">
+                            {money(fixedBenefits)}
+                          </span>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        className="list-add-button"
+                        aria-label="Adicionar benefício mensal"
+                        onClick={() => openFixedModal(null, "income", true)}
+                      >
+                        <Icon name="plus" />
+                        Novo
+                      </button>
+                    </div>
+                    {expandedFixedLists.benefits &&
+                      (fixedBenefitItems.length ? (
+                        <ul>
+                          {fixedBenefitItems.map((item) => {
+                            const source = sourceMap.get(item.sourceId);
+                            const inst = source
+                              ? installmentInfo(source, month)
+                              : null;
+                            const share =
+                              fixedBenefitItems.length > 1 && fixedBenefits > 0
+                                ? Math.round(
+                                    (item.amount / fixedBenefits) * 100,
+                                  )
+                                : null;
+                            return (
+                              <li key={item.key} className="fixed-row">
+                                <div className="fixed-item-info">
+                                  <strong>{item.description}</strong>
+                                  <div className="fixed-item-meta">
+                                    {badge(item.category)}
+                                    {inst && (
+                                      <span
+                                        className={
+                                          "installment-pill" +
+                                          (inst.current === inst.total
+                                            ? " is-final"
+                                            : "")
+                                        }
+                                      >
+                                        {inst.total === 1
+                                          ? "Só este mês"
+                                          : inst.current === inst.total
+                                            ? `Última · ${inst.current}/${inst.total}`
+                                            : `${inst.current}/${inst.total} · até ${shortMonthLabel(inst.endMonth)}`}
+                                      </span>
+                                    )}
+                                    {share !== null && (
+                                      <span className="item-share">
+                                        {share}%
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                                <div className="fixed-item-right">
+                                  <strong className="fixed-item-amount benefit-amount">
+                                    {money(item.amount)}
+                                  </strong>
+                                  <div className="row-actions">
+                                    <button
+                                      type="button"
+                                      aria-label={
+                                        "Mover " +
+                                        item.description +
+                                        " para renda livre"
+                                      }
+                                      onClick={() =>
+                                        void toggleFixedBenefit(item, false)
+                                      }
+                                    >
+                                      Renda livre
+                                    </button>
+                                    <button
+                                      aria-label={"Editar " + item.description}
+                                      onClick={() => openFixedModal(item)}
+                                    >
+                                      Editar
+                                    </button>
+                                    <button
+                                      aria-label={"Excluir " + item.description}
+                                      onClick={() => {
+                                        setError("");
+                                        setDeleting(item);
+                                      }}
+                                    >
+                                      Excluir
+                                    </button>
+                                  </div>
+                                </div>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      ) : (
+                        <div className="fixed-empty">
+                          <p>
+                            Vale-alimentação e vale-refeição (ex.: Alelo). Ficam
+                            separados e não entram na sobra em dinheiro.
+                          </p>
+                        </div>
+                      ))}
+                  </section>
                   <p className="fixed-scope-note">
                     Cadastre uma vez para repetir nos próximos meses ou defina
                     parcelas e mês final.
@@ -1473,7 +1699,7 @@ export default function FinanceApp() {
               />
               <EntriesPie
                 key={`${section}-${punctual.some((e) => e.category !== "Outros") ? "cat" : "item"}`}
-                items={section === "overview" ? fixed : punctual}
+                items={section === "overview" ? fixedCashEntries : punctual}
                 categories={categoryList}
                 defaultGroupBy={
                   section === "overview" ||
@@ -1765,13 +1991,19 @@ export default function FinanceApp() {
               ? editing
                 ? editScope === "single"
                   ? fixedFormType === "income"
-                    ? "Editar entrada deste mês"
+                    ? fixedBenefit
+                      ? "Editar benefício deste mês"
+                      : "Editar entrada deste mês"
                     : "Editar despesa deste mês"
                   : fixedFormType === "income"
-                    ? "Editar entrada mensal"
+                    ? fixedBenefit
+                      ? "Editar benefício mensal"
+                      : "Editar entrada mensal"
                     : "Editar despesa mensal"
                 : fixedFormType === "income"
-                  ? "Nova entrada mensal"
+                  ? fixedBenefit
+                    ? "Novo benefício mensal"
+                    : "Nova entrada mensal"
                   : "Nova despesa mensal"
               : editing
                 ? "Editar lançamento"
@@ -1843,9 +2075,11 @@ export default function FinanceApp() {
                             label="Tipo"
                             name="type"
                             value={fixedFormType}
-                            onChange={(value) =>
-                              setFixedFormType(value as Entry["type"])
-                            }
+                            onChange={(value) => {
+                              const nextType = value as Entry["type"];
+                              setFixedFormType(nextType);
+                              if (nextType !== "income") setFixedBenefit(false);
+                            }}
                             options={[
                               { value: "expense", label: "Despesa" },
                               { value: "income", label: "Entrada" },
@@ -1922,10 +2156,33 @@ export default function FinanceApp() {
                         />
                       </label>
                     )}
+                    {panel === "fixed" && fixedFormType === "income" && (
+                      <label className="benefit-toggle">
+                        <input
+                          type="checkbox"
+                          checked={fixedBenefit}
+                          onChange={(e) => setFixedBenefit(e.target.checked)}
+                        />
+                        <span>
+                          <strong>Benefício restrito (VA/VR · ex.: Alelo)</strong>
+                          <small>
+                            Fica separado em Benefícios e não entra na sobra em
+                            dinheiro livre.
+                          </small>
+                        </span>
+                      </label>
+                    )}
                     {panel === "fixed" && (
                       <CategoryPicker
+                        key={editing?.key ?? "new-fixed"}
                         options={categoryList}
-                        defaultValue={editing?.category ?? "Outros"}
+                        defaultValue={
+                          editing?.category ??
+                          (fixedBenefit &&
+                          categoryList.some((c) => c.name === "Vale-alimentação")
+                            ? "Vale-alimentação"
+                            : "Outros")
+                        }
                         onCreate={async (c) =>
                           persist(
                             {
@@ -2100,7 +2357,9 @@ export default function FinanceApp() {
                       ? editing
                         ? "Salvar alterações"
                         : fixedFormType === "income"
-                          ? "Salvar entrada mensal"
+                          ? fixedBenefit
+                            ? "Salvar benefício mensal"
+                            : "Salvar entrada mensal"
                           : "Salvar despesa mensal"
                       : "Salvar lançamento"}
                 </button>
